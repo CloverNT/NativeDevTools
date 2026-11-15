@@ -37,6 +37,15 @@ Memory::Address NativeDevTools::scanRel(const sym::RelRef& ref, const std::strin
     return *target;
 }
 
+std::size_t NativeDevTools::scanDisp32(const sym::RelRef& ref, const std::string_view what) {
+    const auto r = Memory::findFirstInSection(sym::kModule, sym::kTextSection, ref.sig);
+    if (!r) {
+        logError("offset anchor not found: {}", what);
+        return 0;
+    }
+    return *reinterpret_cast<const std::uint32_t*>(r.get() + ref.rel);
+}
+
 Memory::Address NativeDevTools::scanAsciiz(const std::string_view text, const std::string_view what) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string           pattern;
@@ -89,8 +98,8 @@ bool NativeDevTools::resolveChannelSymbols() {
     mAttachSend      = scanFn<sym::AttachSendFn>(sym::kAttachSend, "AttachDevToolsSession");
     mNameSessionHost = scanAsciiz(sym::kNameDevToolsSessionHost, "name DevToolsSessionHost");
     mNameSession     = scanAsciiz(sym::kNameDevToolsSession, "name DevToolsSession");
-    mCbInfo          = mBase + sym::kCbMethodInfoRva; // residual RVA (no scannable anchor)
-    mCbName          = mBase + sym::kCbMethodNameRva;
+    mCbInfo          = scanText(sym::kCbMethodInfo, "CbMethodInfo (mojo trace method-info cb)");
+    mCbName          = scanText(sym::kCbMethodName, "CbMethodName (mojo trace method-name cb)");
     return !mResolveFailed;
 }
 
@@ -117,6 +126,9 @@ bool NativeDevTools::load() {
     logInfo("{} @ {:#x} ({} bytes)", sym::kModule, mBase, mod->size());
 
     platform::pinSelfModule();
+
+    mApiWcIswcOff = scanDisp32(sym::kApiWcIswcOffAnchor, "api::WebContents inspectable_web_contents_ offset");
+    logInfo("api::WebContents->ISWC offset = {:#x}", mApiWcIswcOff);
 
     if (!resolveSessionSymbols()) {
         logWarn("core signatures not found — installing no hooks, safe exit");

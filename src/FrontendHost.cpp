@@ -228,7 +228,7 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
         void* ackRfh = nullptr;
         if (self->mFromId) {
             void* pApi  = self->mFromId(reinterpret_cast<void*>(self->mWebContentsTable), toInt(ch->targetKey));
-            void* pIswc = pApi ? rd(static_cast<char*>(pApi) + kApiWcIswcOff) : nullptr;
+            void* pIswc = pApi ? rd(static_cast<char*>(pApi) + self->mApiWcIswcOff) : nullptr;
             if (pIswc)
                 ackRfh = self->freshFrontendRfh(pIswc);
         }
@@ -263,7 +263,7 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
             const bool docked = (params.size() > 0 && params[0].is_boolean()) ? params[0].get<bool>() : true;
             if (self->mIswcSetIsDocked && self->mFromId) {
                 void* pApi  = self->mFromId(reinterpret_cast<void*>(self->mWebContentsTable), toInt(ch->targetKey));
-                void* pIswc = pApi ? rd(static_cast<char*>(pApi) + kApiWcIswcOff) : nullptr;
+                void* pIswc = pApi ? rd(static_cast<char*>(pApi) + self->mApiWcIswcOff) : nullptr;
                 void* pView = pIswc ? rd(static_cast<char*>(pIswc) + kIswcViewOff) : nullptr;
                 if (pView) {
                     // dev_tools_bounds @ ISWC+80 sizes the float window; we never set it, so seed a default if empty.
@@ -414,7 +414,7 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
         const int pid = parseIntKey(url, "clovernt_target=");
         if (pid >= 0 && mFromId) {
             void* pApi  = mFromId(reinterpret_cast<void*>(mWebContentsTable), pid);
-            void* pIswc = pApi ? rd(static_cast<char*>(pApi) + kApiWcIswcOff) : nullptr;
+            void* pIswc = pApi ? rd(static_cast<char*>(pApi) + mApiWcIswcOff) : nullptr;
             if (pIswc)
                 setupCdpClient(pid, pIswc, rfh);
         }
@@ -475,7 +475,7 @@ void NativeDevTools::applyInspectedPageBounds(int pageId, int x, int y, int w, i
     void* const pageApi = mFromId(reinterpret_cast<void*>(mWebContentsTable), pageId);
     if (!pageApi)
         return;
-    void* pageIswc = rd(static_cast<char*>(pageApi) + kApiWcIswcOff);
+    void* pageIswc = rd(static_cast<char*>(pageApi) + mApiWcIswcOff);
     if (!pageIswc)
         return;
     void* pageView = rd(static_cast<char*>(pageIswc) + kIswcViewOff);
@@ -496,7 +496,7 @@ void NativeDevTools::closeDock(int pageId) {
     void* const pageApi = mFromId(reinterpret_cast<void*>(mWebContentsTable), pageId);
     if (!pageApi)
         return;
-    void* pageIswc = rd(static_cast<char*>(pageApi) + kApiWcIswcOff);
+    void* pageIswc = rd(static_cast<char*>(pageApi) + mApiWcIswcOff);
     if (!pageIswc)
         return;
     teardownCdpClient(pageIswc);
@@ -697,7 +697,7 @@ void NativeDevTools::installF12Hook() {
                     void* apiwc = mFromId(table, id);
                     if (!apiwc)
                         continue;
-                    void* iswc = rd(static_cast<char*>(apiwc) + kApiWcIswcOff);
+                    void* iswc = rd(static_cast<char*>(apiwc) + mApiWcIswcOff);
                     if (!iswc)
                         continue;
                     if (rd(static_cast<char*>(iswc) + kIswcWebContentsOff) == contentWc) {

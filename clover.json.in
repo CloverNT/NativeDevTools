@@ -3,7 +3,7 @@
   "type": "native",
   "version": "0.1.0",
   "author": "CloverNT",
-  "platform": "windows",
   "description": "Restores QQ's native Chromium DevTools in the browser process.",
-  "entry": "NativeDevTools.dll"
+  "platform": "@PLUGIN_PLATFORM@",
+  "entry": "@PLUGIN_ENTRY@"
 }

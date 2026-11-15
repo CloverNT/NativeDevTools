@@ -206,8 +206,10 @@ inline constexpr const char* kNameDevToolsSession      = "blink.mojom.DevToolsSe
 inline constexpr const char* kNameDevToolsFrontend     = "blink.mojom.DevToolsFrontend";
 inline constexpr const char* kNameDevToolsFrontendHost = "blink.mojom.DevToolsFrontendHost";
 
-inline constexpr std::uintptr_t kCbMethodInfoRva = 0x5EC58B0;
-inline constexpr std::uintptr_t kCbMethodNameRva = 0x5442FE0;
+inline constexpr SignatureView kCbMethodName =
+        "48 8B 41 18 F6 40 10 02 48 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 0F 44 C1 C3"_sigv;
+inline constexpr SignatureView kCbMethodInfo =
+        "48 8B 49 18 31 C0 81 79 0C A5 13 7A 73 48 8D 0D ?? ?? ?? ?? 48 0F 44 C1 C3"_sigv;
 
 inline constexpr std::size_t   kSessionsVecOff = 0x28; // vector<raw_ptr<DevToolsSession>> {begin,end,cap}
 inline constexpr std::size_t   kByClientMapOff = 0x40; // flat_map<Client*, unique_ptr<DevToolsSession>> {begin,end,cap}
@@ -257,7 +259,8 @@ inline constexpr int         kVkF12          = 0x7B;
 //   11 GetTypeForMetrics
 inline constexpr std::size_t kCdpClientVtableSlots = 12;
 
-inline constexpr std::size_t kApiWcIswcOff           = 0x690; // inspectable_web_contents_
+inline constexpr RelRef kApiWcIswcOffAnchor = {
+        "56 48 83 EC 20 83 B9 ?? ?? ?? ?? 03 74 ?? 48 89 CE 48 8B 89 ?? ?? ?? ??"_sigv, 20};
 inline constexpr std::size_t kIswcViewOff            = 0xD0;  // view_
 inline constexpr std::size_t kIswcWebContentsOff     = 0xB0;  // inspected content::WebContents*
 inline constexpr std::size_t kIswcManagedDevtoolsOff = 0xB8;  // managed_devtools_web_contents_

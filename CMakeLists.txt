@@ -1,8 +1,14 @@
-cmake_minimum_required(VERSION 3.28)
-project(NativeDevTools LANGUAGES CXX)
+cmake_minimum_required(VERSION 4.0)
+
+set(CLOVER_MANIFEST_IN "${CMAKE_CURRENT_SOURCE_DIR}/clover.json.in")
+file(READ "${CLOVER_MANIFEST_IN}" CLOVER_MANIFEST)
+string(JSON PLUGIN_NAME GET "${CLOVER_MANIFEST}" name)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CLOVER_MANIFEST_IN}")
+
+project(${PLUGIN_NAME} LANGUAGES CXX)
 
 if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    message(FATAL_ERROR "NativeDevTools must be built with Clang/Clang-CL.")
+    message(FATAL_ERROR "${PROJECT_NAME} must be built with Clang (clang-cl) to match the CloverCore / libc++ (__Cr) ABI.")
 endif ()
 
 set(CMAKE_CXX_STANDARD 23)
@@ -10,9 +16,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
-
-FetchContent_Declare(
-        CloverCore
+set(CLOVERNT_GENERATE_DTS OFF CACHE BOOL "" FORCE) # no .d.ts generator in a native-only plugin build
+FetchContent_Declare(CloverCore
         GIT_REPOSITORY https://github.com/CloverNT/CloverCore.git
         GIT_TAG main
         GIT_SHALLOW TRUE
@@ -20,12 +25,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(CloverCore)
 
-list(APPEND CMAKE_MODULE_PATH "${clovercore_SOURCE_DIR}/cmake")
-set(LIBCXX_GITHUB_REPO "CloverNT/libcxx-build")
-set(LIBCXX_ABI_NAMESPACE "__Cr")
-include(Libc++)
-
-add_library(NativeDevTools SHARED
+add_library(${PROJECT_NAME} SHARED
         src/NativeDevTools.cpp
         src/SessionBookkeeping.cpp
         src/RendererChannel.cpp
@@ -34,24 +34,47 @@ add_library(NativeDevTools SHARED
         src/NativeWc.cpp
         src/DevToolsDataSource.cpp
         src/Platform.Windows.cpp)
-set_target_properties(NativeDevTools PROPERTIES PREFIX "" OUTPUT_NAME "nativedevtools")
+set_target_properties(${PROJECT_NAME} PROPERTIES
+        PREFIX "" # no lib prefix: entry = <name>.dll
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
 
-target_include_directories(NativeDevTools PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(NativeDevTools PRIVATE CloverCore nlohmann_json::nlohmann_json)
+target_include_directories(${PROJECT_NAME} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${clovercore_SOURCE_DIR}/include")
+target_link_libraries(${PROJECT_NAME} PRIVATE CloverCore nlohmann_json::nlohmann_json)
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+        _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
+        CloverNT_SYSTEM_WINDOWS CloverNT_ARCH_X64
+        $<$<CONFIG:Debug>:CloverNT_DEBUG>)
 
-target_use_libcxx(NativeDevTools)
+set(LIBCXX_GITHUB_REPO "CloverNT/libcxx-build")
+set(LIBCXX_ABI_NAMESPACE "__Cr")
+include("${clovercore_SOURCE_DIR}/cmake/Libc++.cmake")
+target_use_libcxx(${PROJECT_NAME})
 
-add_custom_command(TARGET NativeDevTools POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/clover.json" "$<TARGET_FILE_DIR:NativeDevTools>/clover.json"
+set(PLUGIN_DIST "${CMAKE_BINARY_DIR}/dist/${PROJECT_NAME}")
+
+if (WIN32)
+    set(PLUGIN_PLATFORM "windows")
+else ()
+    set(PLUGIN_PLATFORM "linux")
+endif ()
+set(PLUGIN_ENTRY "${PROJECT_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+configure_file("${CLOVER_MANIFEST_IN}" "${PLUGIN_DIST}/clover.json" @ONLY)
+
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PLUGIN_DIST}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${PROJECT_NAME}>" "${PLUGIN_DIST}/"
+        COMMENT "Packaging ${PROJECT_NAME} -> ${PLUGIN_DIST}"
         VERBATIM)
 
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.pak")
-    add_custom_command(TARGET nativedevtools POST_BUILD
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.pak" "$<TARGET_FILE_DIR:NativeDevTools>/devtools_resources.pak"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.pak" "${PLUGIN_DIST}/devtools_resources.pak"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.map" "$<TARGET_FILE_DIR:NativeDevTools>/devtools_resources.map"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.map" "${PLUGIN_DIST}/devtools_resources.map"
             COMMENT "Staging bundled DevTools pak"
             VERBATIM)
 endif ()

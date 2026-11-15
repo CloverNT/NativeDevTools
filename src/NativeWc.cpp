@@ -95,7 +95,7 @@ void NativeDevTools::createAndDockDevTools(int pageId) {
         logWarn("[dock] FromID miss page={}", pageId);
         return;
     }
-    void* pageIswc = rd(static_cast<char*>(pageApi) + kApiWcIswcOff);
+    void* pageIswc = rd(static_cast<char*>(pageApi) + mApiWcIswcOff);
     if (!pageIswc)
         return;
     void* pageView = rd(static_cast<char*>(pageIswc) + kIswcViewOff);

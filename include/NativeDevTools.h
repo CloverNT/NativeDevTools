@@ -98,6 +98,8 @@ private:
         return reinterpret_cast<Fn*>(scanText(sig, what));
     }
     Memory::Address scanRel(const sym::RelRef& ref, std::string_view what);
+
+    std::size_t scanDisp32(const sym::RelRef& ref, std::string_view what);
     template <class Fn>
     Fn* scanRelFn(const sym::RelRef& ref, const std::string_view what) {
         return reinterpret_cast<Fn*>(scanRel(ref, what));
@@ -129,6 +131,7 @@ private:
     }
 
     Memory::Address mBase{};
+    std::size_t     mApiWcIswcOff{}; // api::WebContents -> inspectable_web_contents_ (derived at load)
     bool            mResolveFailed{};
     bool            mRendererChannel{};
     bool            mAppHandlers{};
