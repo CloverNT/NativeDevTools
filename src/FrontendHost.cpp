@@ -368,10 +368,14 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
         logWarn("[frontend] remote bind primitives missing");
         return;
     }
-    void* frontendEc = nullptr;
-    void* vFrontend  = mNew(8);
+    struct {
+        void*         ec;
+        std::uint32_t version;
+        std::uint32_t pad;
+    } frontendState{};
+    void* vFrontend = mNew(8);
     mPassThroughCtor(vFrontend);
-    mSessBind(&frontendEc,
+    mSessBind(&frontendState,
               &hFrontendRemote,
               0u,
               &vFrontend,
@@ -380,6 +384,7 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
               reinterpret_cast<void*>(mCbInfo),
               reinterpret_cast<void*>(mCbName));
     releaseSieh(&hFrontendRemote);
+    void* const frontendEc = frontendState.ec;
     if (!frontendEc) {
         logWarn("[frontend] null frontendEc — skip SetupDevToolsFrontend");
         return;

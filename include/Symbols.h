@@ -96,7 +96,7 @@ using CreatePairFn          = void(void**, void**); // fill two SIEH holders as 
 using HostBindFn = void(void*, void*, void*, void*, SpanArg, void*, std::uint32_t, const void*, void*, void*);
 // (&ec, &sieh, stub, &validator, sync_method_ordinals span, taskrunner, version, name, cbInfo, cbName)
 using SessBindFn = void(void*, void*, std::uint32_t, void*, void*, const void*, void*, void*);
-// (&ec, &sieh, version, &validator, taskrunner, name, cbInfo, cbName)
+// (&state16{ec,version}, &sieh, version, &validator, taskrunner, name, cbInfo, cbName)
 using IoBindFn          = void(void*, void*, void*);                           // (io_base, &remote_state16, taskrunner)
 using MojoCreatePipeFn  = std::int32_t(void*, std::uint64_t*, std::uint64_t*); // ipcz MojoHandle = 8-byte pointer
 using PassThroughCtorFn = void(void*);
