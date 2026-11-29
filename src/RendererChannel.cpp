@@ -6,6 +6,11 @@ namespace ndt {
 
 using namespace sym;
 
+void NativeDevTools::releaseSieh(void** handle) {
+    if (mSiehDtor && handle && *handle)
+        mSiehDtor(handle);
+}
+
 void NativeDevTools::onAttachToAgent(void* session, void* agent, char forceIo) {
     char* s = static_cast<char*>(session);
     if (rd(s + kRecvEcOff))
@@ -27,13 +32,12 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     mSiehCtor(&hHostBind);
     mCreatePair(&hHostPass, &hHostBind);
     void* vHost = mNew(8);
-    mPassThroughCtor(vHost);            // RequestValidator(PassThroughFilter)
-    std::uint64_t spanHost[2] = {0, 0}; // sync-method ordinals span (none)
+    mPassThroughCtor(vHost); // RequestValidator(PassThroughFilter)
     mHostBind(session + kRecvEcOff,
               &hHostBind,
               session + kRecvStubOff,
               &vHost,
-              spanHost,
+              SpanArg{nullptr, 0}, // sync-method ordinals (none)
               nullptr,
               0u,
               nameHost,
@@ -51,7 +55,9 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     mCreatePair(&hSessPass, &hSessBind);
     void* vSess = mNew(8);
     mPassThroughCtor(vSess);
+    releaseSieh(&hHostBind);
     mSessBind(session + kSessEcOff, &hSessBind, 0u, &vSess, nullptr, nameSess, cbInfo, cbName);
+    releaseSieh(&hSessBind);
     void* sessEc = rd(session + kSessEcOff);
     if (sessEc) {
         void* sessProxy = mNew(16);
@@ -71,6 +77,8 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     std::uint8_t scriptStr[24] = {0};
     std::uint8_t sessIdStr[24] = {0};
     mAttachSend(agent, &hostPending, &sessArg, ioHolder, &statePtr, scriptStr, 0, 1, sessIdStr, 0);
+    releaseSieh(&hostPending.handle);
+    releaseSieh(&sessArg);
 
     session[kSuspendFlagOff] = 0; // suspended_sending_messages_to_agent_ = false
     logDebug("[channel] renderer channel attached: session={} agent={} force_io={}",

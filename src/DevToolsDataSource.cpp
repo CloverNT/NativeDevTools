@@ -162,13 +162,14 @@ void NativeDevTools::installBundledDataSourceHook() {
                     original(self, pathStr, callback);
                     return;
                 }
-                struct {
-                    const void* data;
-                    std::size_t size;
-                } ds{content->data(), content->size()};
-                mRefCountedMemCtor(obj, &ds);                                       // stores {data,size}
-                *reinterpret_cast<volatile long*>(static_cast<char*>(obj) + 8) = 1; // refcount = 1
-                mCallbackRun(callback, obj);                                        // consumes callback, releases bytes
+                mRefCountedMemCtor(obj, SpanArg{content->data(), content->size()});         // stores {data,size}
+                *reinterpret_cast<volatile std::int32_t*>(static_cast<char*>(obj) + 8) = 1; // refcount = 1
+#if NDT_CALLBACK_BY_VALUE
+                void* cbSlot = callback;
+                mCallbackRun(&cbSlot, obj);
+#else
+                mCallbackRun(callback, obj); // callback = caller temp; consumes it, releases bytes
+#endif
             },
             Memory::Hook::Options{.owner = owner});
     if (!hook) {

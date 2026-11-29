@@ -52,8 +52,12 @@ void* NativeDevTools::createDevToolsWc(void* pageWc, void* pageIswc, const std::
                     s->exitNodeContext(c, h);
                 }
             } guard{this, v8ctx, hs};
+#if NDT_ABI_ITANIUM
+            (void) mFromOrCreate(isolate, newWc); // gin::Handle comes back in RAX:RDX (unused)
+#else
             alignas(16) std::uint8_t handle[16] = {};
             mFromOrCreate(handle, isolate, newWc);
+#endif
             logInfo("[wc] FromOrCreate done (node main context entered) wc={}", newWc);
         } else {
             logWarn("[wc] could not enter node context — skipping FromOrCreate (devtools:// may blank)");
@@ -62,20 +66,20 @@ void* NativeDevTools::createDevToolsWc(void* pageWc, void* pageIswc, const std::
 
     alignas(16) std::uint8_t gurl[0x200];
     std::memset(gurl, 0, sizeof(gurl));
-    struct Sv {
-        const char* data;
-        std::size_t len;
-    } sv{url.data(), url.size()};
-    mGurlCtor(gurl, &sv);
+    mGurlCtor(gurl, SpanArg{url.data(), url.size()}); // std::string_view by value
 
     alignas(16) std::uint8_t lp[0x400];
     std::memset(lp, 0, sizeof(lp));
     mLoadUrlParams(lp, gurl);
 
-    void*                    navctrl = static_cast<char*>(newWc) + kNavControllerOff;
+    void* navctrl = static_cast<char*>(newWc) + kNavControllerOff;
+#if NDT_ABI_ITANIUM
+    (void) mLoadUrlWithParams(navctrl, lp); // WeakPtr<NavigationHandle> comes back in RAX:RDX (unused)
+#else
     alignas(16) std::uint8_t weak[0x20];
     std::memset(weak, 0, sizeof(weak));
     mLoadUrlWithParams(navctrl, weak, lp);
+#endif
     logInfo("[wc] created + navigated: wc={} url={}", newWc, url);
     return newWc;
 }

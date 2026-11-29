@@ -33,9 +33,10 @@ add_library(${PROJECT_NAME} SHARED
         src/CdpClient.cpp
         src/NativeWc.cpp
         src/DevToolsDataSource.cpp
-        src/Platform.Windows.cpp)
+        $<$<PLATFORM_ID:Windows>:src/Platform.Windows.cpp>
+        $<$<PLATFORM_ID:Linux>:src/Platform.Linux.cpp>)
 set_target_properties(${PROJECT_NAME} PROPERTIES
-        PREFIX "" # no lib prefix: entry = <name>.dll
+        PREFIX "" # no lib prefix: entry = <name>.dll / <name>.so
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON)
 
@@ -44,9 +45,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
         "${clovercore_SOURCE_DIR}/include")
 target_link_libraries(${PROJECT_NAME} PRIVATE CloverCore nlohmann_json::nlohmann_json)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
-        _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
-        CloverNT_SYSTEM_WINDOWS CloverNT_ARCH_X64
+        "$<$<PLATFORM_ID:Windows>:_CRT_SECURE_NO_WARNINGS;WIN32_LEAN_AND_MEAN;NOMINMAX>"
         $<$<CONFIG:Debug>:CloverNT_DEBUG>)
+if (NOT WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dl)
+    # Keep the statically linked libc++ private (same as CloverCore): only clovernt_plugin_load is exported.
+    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,libc++.a:libc++abi.a")
+endif ()
 
 set(LIBCXX_GITHUB_REPO "CloverNT/libcxx-build")
 set(LIBCXX_ABI_NAMESPACE "__Cr")

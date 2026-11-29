@@ -23,7 +23,9 @@ std::uint64_t NativeDevTools::restoreAttach(void* agentHost, void* client) {
         return 0;
     }
 
-    const std::uint32_t mode = *reinterpret_cast<std::uint32_t*>(*reinterpret_cast<std::uintptr_t*>(ah) - 4);
+    // GetSessionMode() is a per-class constant stored next to the agent host's vtable.
+    const std::uint32_t mode =
+            *reinterpret_cast<std::uint32_t*>(*reinterpret_cast<std::uintptr_t*>(ah) + mSessionModeOff);
 
     void* session = mNew(kSessionSize);
     if (!session) {
@@ -68,11 +70,10 @@ std::uint64_t NativeDevTools::restoreAttach(void* agentHost, void* client) {
 void NativeDevTools::restoreAppHandlers(void* agentHost, void* session) {
     if (!mAppHandlers || !session)
         return;
-    void* loop =
-            rd(static_cast<char*>(session) + kSessionUvHandleOff + kUvHandleLoopOff); // uv_handle_get_loop(session+24)
+    void* client = rd(static_cast<char*>(session) + kSessionClientOff); // StorageHandler ctor arg 3
 
     if (void* sh = mNew(kStorageHandlerSize)) {
-        mStorageCtor(sh, agentHost, loop);
+        mStorageCtor(sh, agentHost, client);
         void* slot = sh;
         mAddHandler(session, &slot);
         logInfo("[apph] + StorageHandler {} -> session {}", sh, session);
@@ -240,7 +241,7 @@ int NativeDevTools::unlinkInjectedOn(char* ah, void** outDestroy, int cap) {
             mInjected[i].session = nullptr;
             continue;
         }
-        void* client = rd(static_cast<char*>(session) + 0x20); // client_ @ session+0x20
+        void* client = rd(static_cast<char*>(session) + kSessionClientOff);
         eraseVec8(ah + kSessionsVecOff, session);
         if (client)
             eraseMap16(ah + kByClientMapOff, client);

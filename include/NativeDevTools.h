@@ -31,26 +31,33 @@ public:
     static void sHostImplDispatch(void* implThis, void* dictValue); // DispatchEmbedderMessage
     static void sHostImplDtor(void* implThis);                      // dtor
 
-    static void
-    sCdpDispatch(void* client, void* agentHost, void* span);        // DispatchProtocolMessage
-    static void sCdpAgentHostClosed(void* client, void* agentHost); // AgentHostClosed
+    static void sCdpDispatch(void* client, void* agentHost, sym::SpanArg message); // DispatchProtocolMessage
+    static void sCdpAgentHostClosed(void* client, void* agentHost);                // AgentHostClosed
 
 private:
-    bool resolveSessionSymbols();
-    bool resolveChannelSymbols();
-    bool resolveAppHandlers();
-    void installAttachClientHook();
-    void installDrainHook();
-    void installAttachToAgentHook();
-    void installDetachHook();
-    void installAutoAttachWiringFix();
-    void installReadyToCommitHook();
-    void installCloseDevToolsHook();
-    void installBundledDataSourceHook();
-    void installF12Hook();
-    void resolveContextEntry();
-    bool enterNodeContext(void* isolate, void* hsBuf, void*& ctxOut);
-    void exitNodeContext(void* ctxLocalVal, void* hsBuf);
+    bool  resolveSessionSymbols();
+    bool  resolveChannelSymbols();
+    bool  resolveAppHandlers();
+    void  installAttachClientHook();
+    void  installDrainHook();
+    void  installAttachToAgentHook();
+    void  installSetRendererInternalHook();
+    void  installFrontendImplDispatchHook();
+    void  installDetachHook();
+    void  installAutoAttachWiringFix();
+    void  installReadyToCommitHook();
+    void  installCloseDevToolsHook();
+    void  installBundledDataSourceHook();
+    void  installF12Hook();
+    void  resolveContextEntry();
+    bool  resolveHandleScopeLayout();
+    void  openHandleScope(void* isolate, void* hsBuf);
+    void  closeHandleScope(void* hsBuf);
+    void* currentContext(void* isolate);
+    void  releaseSieh(void** handle);
+    bool  isHostChannel(void* p) const;
+    bool  enterNodeContext(void* isolate, void* hsBuf, void*& ctxOut);
+    void  exitNodeContext(void* ctxLocalVal, void* hsBuf);
 
     bool                 loadBundledPak();
     const std::string*   decodeResource(const std::string& rel);
@@ -98,8 +105,13 @@ private:
         return reinterpret_cast<Fn*>(scanText(sig, what));
     }
     Memory::Address scanRel(const sym::RelRef& ref, std::string_view what);
+    template <class Fn>
+    Fn* scanFn(const sym::RelRef& ref, const std::string_view what) { // function reached through a call-site anchor
+        return reinterpret_cast<Fn*>(scanRel(ref, what));
+    }
 
-    std::size_t scanDisp32(const sym::RelRef& ref, std::string_view what);
+    std::ptrdiff_t  scanImm(const sym::ImmRef& ref, std::string_view what);
+    Memory::Address scanPatchSite(const sym::BytePatch& patch, std::string_view what);
     template <class Fn>
     Fn* scanRelFn(const sym::RelRef& ref, const std::string_view what) {
         return reinterpret_cast<Fn*>(scanRel(ref, what));
@@ -131,7 +143,8 @@ private:
     }
 
     Memory::Address mBase{};
-    std::size_t     mApiWcIswcOff{}; // api::WebContents -> inspectable_web_contents_ (derived at load)
+    std::size_t     mApiWcIswcOff{}; // api::WebContents -> inspectable_web_contents_ (derived)
+    std::ptrdiff_t  mSessionModeOff{sym::kSessionModeVptrOff}; // vptr-relative GetSessionMode() constant
     bool            mResolveFailed{};
     bool            mRendererChannel{};
     bool            mAppHandlers{};
@@ -150,6 +163,7 @@ private:
 
     sym::UpdateRendererFn*  mUpdateRenderer{};
     sym::SiehCtorFn*        mSiehCtor{};
+    sym::SiehDtorFn*        mSiehDtor{}; // Itanium only: by-value SIEH args are caller-destroyed
     sym::CreatePairFn*      mCreatePair{};
     sym::HostBindFn*        mHostBind{};
     sym::SessBindFn*        mSessBind{};
@@ -192,6 +206,10 @@ private:
     sym::IsolateGetCurrentContextFn* mGetCurrentContext{};
     sym::HandleScopeCtorFn*          mHandleScopeCtor{};
     sym::HandleScopeDtorFn*          mHandleScopeDtor{};
+    sym::DeleteExtensionsFn*         mDeleteExtensions{}; // Linux: inline HandleScope emulation
+    std::uint32_t                    mHsNextOff{};
+    std::uint32_t                    mHsLimitOff{};
+    std::uint32_t                    mHsLevelOff{};
     sym::ContextEnterFn*             mContextEnter{};
     sym::ContextExitFn*              mContextExit{};
     sym::GetCurrentEnvFn*            mGetCurrentEnv{};
@@ -229,6 +247,9 @@ private:
     std::unique_ptr<Memory::Hook::InlineHandle<sym::AttachClientFn>>          mHook;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::AttachToAgentFn>>         mAttachHook;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::ForceDetachAllFn>>        mDrainHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::ForceDetachAllFn>>        mDrainVirtualHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::SetRendererInternalFn>>   mSetRendererHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::FhImplDispatchFn>>        mFhImplDispatchHook;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::DebuggerDetachFn>>        mDetachHook;
     Memory::PatchHandle                                                       mAutoAttachPatch;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::ReadyToCommitFn>>         mReadyToCommitHook;

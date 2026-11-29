@@ -1,5 +1,6 @@
 #include "NativeDevTools.h"
 
+#include <cstring>
 #include <fstream>
 
 #include <nlohmann/json.hpp>
@@ -22,10 +23,16 @@ namespace {
         void*           frontendRfh; // frontend frame RFH (prefs/getHostConfig ack target)
     };
 
-    const void* gHostImplVtable[2] = {
+    const void* gHostImplVtable[] = {
             reinterpret_cast<const void*>(&NativeDevTools::sHostImplDtor),
+#if NDT_ABI_ITANIUM
+            reinterpret_cast<const void*>(&NativeDevTools::sHostImplDtor),
+#endif
             reinterpret_cast<const void*>(&NativeDevTools::sHostImplDispatch),
     };
+
+    // DispatchEmbedderMessage takes base::Value::Dict by value: MSVC callees destroy it, Itanium callers do.
+    constexpr bool kHandlerOwnsDict = !NDT_ABI_ITANIUM;
 
     // "<key>=<value>" from a URL (up to & or #); empty if absent.
     std::string parseKey(const std::string& url, std::string_view key) {
@@ -175,14 +182,14 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
                 }
             }
         }
-        if (self->mDictDtor)
+        if (kHandlerOwnsDict && self->mDictDtor)
             self->mDictDtor(dictValue);
         return;
     }
 
     if (method == "closeWindow") {
         self->closeDock(toInt(ch->targetKey));
-        if (self->mDictDtor)
+        if (kHandlerOwnsDict && self->mDictDtor)
             self->mDictDtor(dictValue);
         return;
     }
@@ -195,7 +202,7 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
                 self->sendCdpToPage(toInt(ch->targetKey), cdp.data(), cdp.size());
             }
         }
-        if (self->mDictDtor)
+        if (kHandlerOwnsDict && self->mDictDtor)
             self->mDictDtor(dictValue);
         return;
     }
@@ -284,8 +291,42 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
         } else
             ack(nlohmann::json::object()); // getHostConfig etc. -> {}
     }
-    if (self->mDictDtor)
+    if (kHandlerOwnsDict && self->mDictDtor)
         self->mDictDtor(dictValue);
+}
+
+bool NativeDevTools::isHostChannel(void* p) const {
+    if (!p)
+        return false;
+    for (int i = 0; i < mHostChannelN; ++i)
+        if (mHostChannels[i] == p)
+            return true;
+    return false;
+}
+
+void NativeDevTools::installFrontendImplDispatchHook() {
+#if NDT_HOOK_FH_IMPL_DISPATCH
+    const Memory::Address entry = scanText(kFhImplDispatch, "DevToolsFrontendHostImpl::DispatchEmbedderMessage");
+    if (!entry)
+        return;
+    const auto owner = Plugin::PluginManager::getPlugin(name());
+    auto       hook  = Memory::Hook::Inline::create<FhImplDispatchFn>(
+            entry,
+            [this](auto& original, void* impl, void* dict) -> void {
+                if (isHostChannel(impl)) {
+                    sHostImplDispatch(impl, dict);
+                    return;
+                }
+                original(impl, dict);
+            },
+            Memory::Hook::Options{.owner = owner});
+    if (!hook) {
+        logError("[frontend] hook DispatchEmbedderMessage failed: {}", hook.error().message);
+        return;
+    }
+    mFhImplDispatchHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    logInfo("[frontend] hooked DevToolsFrontendHostImpl::DispatchEmbedderMessage @ {:#x}", entry);
+#endif
 }
 
 void NativeDevTools::clearHostChannelRfh(void* deadRfh) {
@@ -321,6 +362,7 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
     mCreatePair(&hFrontendRemote, &hFrontendReceiver);
     std::string ifaceName = kNameDevToolsFrontend;
     mGetAssocProxy(proxy, &ifaceName, &hFrontendReceiver);
+    releaseSieh(&hFrontendReceiver);
 
     if (!mSessBind || !mNew || !mPassThroughCtor) {
         logWarn("[frontend] remote bind primitives missing");
@@ -337,6 +379,7 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
               reinterpret_cast<const void*>(mNameFrontend),
               reinterpret_cast<void*>(mCbInfo),
               reinterpret_cast<void*>(mCbName));
+    releaseSieh(&hFrontendRemote);
     if (!frontendEc) {
         logWarn("[frontend] null frontendEc — skip SetupDevToolsFrontend");
         return;
@@ -348,8 +391,8 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
     mCreatePair(&hHostPass, &hHostBind);
 
     if (mHostBind && mNew && mPassThroughCtor) {
-        void* const slot2 = rd(reinterpret_cast<const void*>(mFhStubVtable + 16));
-        const bool  vtok  = slot2 == reinterpret_cast<void*>(mFhAcceptWrapper);
+        void* const accept = rd(reinterpret_cast<const void*>(mFhStubVtable + kFhStubAcceptSlotOff));
+        const bool  vtok   = accept == reinterpret_cast<void*>(mFhAcceptWrapper);
         if (!vtok) {
             logWarn("[frontend] stub vtable identity check failed — skip receiver bind");
         } else {
@@ -386,17 +429,17 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
                 ch->frontendRfh = rfh;
                 void* vHost     = mNew(8);
                 mPassThroughCtor(vHost);
-                std::uint64_t span[2] = {0, 0}; // no sync methods
                 mHostBind(&ch->hostEc,
                           &hHostBind,
                           &ch->stubVtable,
                           &vHost,
-                          span,
+                          SpanArg{nullptr, 0}, // no sync methods
                           nullptr,
                           0u,
                           reinterpret_cast<const void*>(mNameFrontendHost),
                           reinterpret_cast<void*>(mCbInfo),
                           reinterpret_cast<void*>(mCbName));
+                releaseSieh(&hHostBind);
                 logInfo("[frontend] DevToolsFrontendHost receiver bound ({}): target=\"{}\" channels={}",
                         reused ? "reused" : "new",
                         ch->targetKey,
@@ -463,6 +506,8 @@ void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::stri
     mSiehCopy(&hostCopy, &hostStruct);
     bufbase = rd<char*>(msg + 0x18);
     mSerRemote(&hostCopy, hostStruct.version, msg, bufbase + off + 16);
+    releaseSieh(&hostCopy);
+    releaseSieh(&hostStruct.handle);
 
     mSendMsg(frontendEc, msg);
     mMsgDtor(msg);
@@ -582,6 +627,7 @@ void NativeDevTools::installReadyToCommitHook() {
     }
     mReadyToCommitHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
     logInfo("[frontend] hooked ReadyToCommitNavigation @ {:#x}", entry);
+    installFrontendImplDispatchHook();
 }
 
 void NativeDevTools::resolveContextEntry() {
@@ -595,27 +641,39 @@ void NativeDevTools::resolveContextEntry() {
         return nullptr;
     };
     mGetCurrentContext = reinterpret_cast<IsolateGetCurrentContextFn*>(ex(kV8IsolateGetCurrentContextExport));
-    mHandleScopeCtor   = reinterpret_cast<HandleScopeCtorFn*>(ex(kV8HandleScopeCtorExport));
-    mHandleScopeDtor   = reinterpret_cast<HandleScopeDtorFn*>(ex(kV8HandleScopeDtorExport));
     mContextEnter      = reinterpret_cast<ContextEnterFn*>(ex(kV8ContextEnterExport));
     mContextExit       = reinterpret_cast<ContextExitFn*>(ex(kV8ContextExitExport));
     mGetCurrentEnv     = reinterpret_cast<GetCurrentEnvFn*>(ex(kNodeGetCurrentEnvExport));
     mGetMainContext    = reinterpret_cast<GetMainContextFn*>(ex(kNodeGetMainContextExport));
-    const bool ready   = mGetCurrentContext && mHandleScopeCtor && mHandleScopeDtor && mContextEnter && mContextExit &&
-                         mGetCurrentEnv && mGetMainContext && mIsolateGetCurrent;
+#if NDT_ABI_ITANIUM
+    mDeleteExtensions = reinterpret_cast<DeleteExtensionsFn*>(ex(kV8HandleScopeDeleteExtensionsExport));
+    const bool scopes = resolveHandleScopeLayout() && mDeleteExtensions;
+#else
+    mHandleScopeCtor  = reinterpret_cast<HandleScopeCtorFn*>(ex(kV8HandleScopeCtorExport));
+    mHandleScopeDtor  = reinterpret_cast<HandleScopeDtorFn*>(ex(kV8HandleScopeDtorExport));
+    const bool scopes = mHandleScopeCtor && mHandleScopeDtor;
+#endif
+    const bool ready = mGetCurrentContext && scopes && mContextEnter && mContextExit && mGetCurrentEnv &&
+                       mGetMainContext && mIsolateGetCurrent;
     if (!ready) {
         logWarn("[context] context-entry primitives incomplete");
+        mGetMainContext = nullptr; // enterNodeContext() bails out
         return;
     }
 
     if (void* iso = mIsolateGetCurrent()) {
-        alignas(16) unsigned char ctxLocal[8] = {};
-        mGetCurrentContext(iso, ctxLocal);
-        if (void* ctx = *reinterpret_cast<void**>(ctxLocal))
+#if NDT_ABI_ITANIUM
+        alignas(16) unsigned char hs[32] = {};
+        openHandleScope(iso, hs);
+#endif
+        if (void* ctx = currentContext(iso))
             if (void* env = mGetCurrentEnv(ctx)) {
                 mNodeEnv.store(env, std::memory_order_relaxed);
                 logInfo("[context] captured node env at load");
             }
+#if NDT_ABI_ITANIUM
+        closeHandleScope(hs);
+#endif
     }
     if (mNodeEnv.load(std::memory_order_relaxed))
         return;
@@ -638,17 +696,101 @@ void NativeDevTools::resolveContextEntry() {
     logInfo("[context] Context::Enter capture hook installed");
 }
 
+bool NativeDevTools::resolveHandleScopeLayout() {
+#if NDT_ABI_ITANIUM
+    const auto mod = Memory::findModule(kModule);
+    if (!mod)
+        return false;
+    const auto ctor = mod->findExport(kV8EscapableHandleScopeCtorExport);
+    if (!ctor) {
+        logWarn("[context] export not found: {}", kV8EscapableHandleScopeCtorExport);
+        return false;
+    }
+    const auto* code = reinterpret_cast<const std::uint8_t*>(*ctor);
+    const auto  d32  = [&](std::size_t i) {
+        std::uint32_t v;
+        std::memcpy(&v, code + i, sizeof(v));
+        return v;
+    };
+    for (std::size_t i = 0; i + 7 <= 0x80 && !(mHsNextOff && mHsLimitOff && mHsLevelOff); ++i) {
+        if (!mHsNextOff && code[i] == 0x48 && code[i + 1] == 0x8B && code[i + 2] == 0x86) // mov rax,[rsi+d32]
+            mHsNextOff = d32(i + 3);
+        else if (!mHsLimitOff && code[i] == 0x48 && code[i + 1] == 0x3B && code[i + 2] == 0x86) // cmp rax,[rsi+d32]
+            mHsLimitOff = d32(i + 3);
+        else if (!mHsLevelOff && code[i] == 0xFF && code[i + 1] == 0x86) // inc dword [rsi+d32]
+            mHsLevelOff = d32(i + 2);
+    }
+    const bool ok = mHsNextOff && mHsLimitOff == mHsNextOff + 8 && mHsLevelOff == mHsLimitOff + 8;
+    if (!ok) {
+        logWarn("[context] HandleScopeData layout not recognised (next={:#x} limit={:#x} level={:#x})",
+                mHsNextOff,
+                mHsLimitOff,
+                mHsLevelOff);
+        mHsNextOff = mHsLimitOff = mHsLevelOff = 0;
+        return false;
+    }
+    logInfo("[context] isolate HandleScopeData @ +{:#x}", mHsNextOff);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void NativeDevTools::openHandleScope(void* isolate, void* hsBuf) {
+#if NDT_ABI_ITANIUM
+    auto* const iso = static_cast<char*>(isolate);
+    auto* const hs  = static_cast<void**>(hsBuf); // {isolate, prev_next, prev_limit} — v8::HandleScope layout
+    hs[0]           = isolate;
+    hs[1]           = rd(iso + mHsNextOff);
+    hs[2]           = rd(iso + mHsLimitOff);
+    ++*reinterpret_cast<std::int32_t*>(iso + mHsLevelOff);
+#else
+    mHandleScopeCtor(hsBuf, isolate);
+#endif
+}
+
+void NativeDevTools::closeHandleScope(void* hsBuf) {
+#if NDT_ABI_ITANIUM
+    auto* const hs  = static_cast<void**>(hsBuf);
+    auto* const iso = static_cast<char*>(hs[0]);
+    if (!iso)
+        return;
+    *reinterpret_cast<void**>(iso + mHsNextOff) = hs[1];
+    --*reinterpret_cast<std::int32_t*>(iso + mHsLevelOff);
+    if (rd(iso + mHsLimitOff) != hs[2]) {
+        *reinterpret_cast<void**>(iso + mHsLimitOff) = hs[2];
+        mDeleteExtensions(hsBuf, iso);
+    }
+#else
+    mHandleScopeDtor(hsBuf);
+#endif
+}
+
+void* NativeDevTools::currentContext(void* isolate) {
+#if NDT_ABI_ITANIUM
+    return mGetCurrentContext(isolate);
+#else
+    alignas(16) unsigned char ctxLocal[8] = {};
+    mGetCurrentContext(isolate, ctxLocal);
+    return *reinterpret_cast<void**>(ctxLocal);
+#endif
+}
+
 bool NativeDevTools::enterNodeContext(void* isolate, void* hsBuf, void*& ctxOut) {
     ctxOut    = nullptr;
     void* env = mNodeEnv.load(std::memory_order_relaxed);
-    if (!isolate || !env || !mHandleScopeCtor || !mGetMainContext || !mContextEnter || !mHandleScopeDtor)
+    if (!isolate || !env || !mGetMainContext || !mContextEnter)
         return false;
-    mHandleScopeCtor(hsBuf, isolate);
+    openHandleScope(isolate, hsBuf);
+#if NDT_ABI_ITANIUM
+    void* ctx = mGetMainContext(env);
+#else
     alignas(16) unsigned char ctxLocal[8] = {};
     mGetMainContext(ctxLocal, env);
     void* ctx = *reinterpret_cast<void**>(ctxLocal);
+#endif
     if (!ctx) {
-        mHandleScopeDtor(hsBuf);
+        closeHandleScope(hsBuf);
         return false;
     }
     mContextEnter(ctx);
@@ -659,8 +801,7 @@ bool NativeDevTools::enterNodeContext(void* isolate, void* hsBuf, void*& ctxOut)
 void NativeDevTools::exitNodeContext(void* ctxLocalVal, void* hsBuf) {
     if (ctxLocalVal && mContextExit)
         mContextExit(ctxLocalVal);
-    if (mHandleScopeDtor)
-        mHandleScopeDtor(hsBuf);
+    closeHandleScope(hsBuf);
 }
 
 void NativeDevTools::installF12Hook() {
@@ -681,15 +822,9 @@ void NativeDevTools::installF12Hook() {
                 const int type = *reinterpret_cast<const int*>(static_cast<const char*>(event) + kKbEventTypeOff);
                 if (type != 7)
                     return r; // kRawKeyDown only
-                bool f12 = false;
-                for (int off = 0x54; off <= 0x60; off += 4)
-                    if (*reinterpret_cast<const int*>(static_cast<const char*>(event) + off) == kVkF12) {
-                        f12 = true;
-                        break;
-                    }
-                if (!f12 || !contentWc)
+                const int key = *reinterpret_cast<const int*>(static_cast<const char*>(event) + kKbKeyCodeOff);
+                if (key != kVkF12 || !contentWc) // windows_key_code
                     return r;
-                // rcx is the delegate subobject, not the api wc; map via the source content wc instead.
                 void* const table    = reinterpret_cast<void*>(mWebContentsTable);
                 int         pageId   = -1;
                 void*       pageIswc = nullptr;

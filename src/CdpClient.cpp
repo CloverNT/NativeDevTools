@@ -23,7 +23,7 @@ namespace {
 
     void* cdpDtor(void* thisp, unsigned int /*flags*/) {
         return thisp;
-    } // lifetime is ours; never delete
+    } // lifetime is ours; never delete (MSVC scalar deleting dtor / Itanium D1 and D0 — the flag is ignored)
     char cdpMayAttachUrl(void* /*t*/) {
         return 1;
     }
@@ -46,13 +46,17 @@ namespace {
         return 0;
     } // JSON text CDP
 
-    void* cdpNavInitiatorOrigin(void* retbuf, void* /*t*/) {
-        if (retbuf)
-            *static_cast<std::uint64_t*>(retbuf) = 0;
+    // Virtuals returning a class: MSVC passes the hidden result pointer after this, Itanium passes it before.
+    void* navInitiatorOrigin(void* retbuf) {
+        // std::optional<url::Origin> = {Origin (80 bytes), engaged flag @ +80}: return std::nullopt.
+        if (retbuf) {
+            *static_cast<std::uint64_t*>(retbuf)   = 0;
+            static_cast<std::uint8_t*>(retbuf)[80] = 0;
+        }
         return retbuf;
     }
 
-    void* cdpTypeForMetrics(void* retbuf, void* /*t*/) {
+    void* typeForMetrics(void* retbuf) {
         auto* r = static_cast<std::uint8_t*>(retbuf);
         for (int i = 0; i < 24; ++i)
             r[i] = 0;
@@ -65,8 +69,27 @@ namespace {
         return retbuf;
     }
 
+#if NDT_ABI_ITANIUM
+    void* cdpNavInitiatorOrigin(void* retbuf, void* /*t*/) {
+        return navInitiatorOrigin(retbuf);
+    }
+    void* cdpTypeForMetrics(void* retbuf, void* /*t*/) {
+        return typeForMetrics(retbuf);
+    }
+#else
+    void* cdpNavInitiatorOrigin(void* /*t*/, void* retbuf) {
+        return navInitiatorOrigin(retbuf);
+    }
+    void* cdpTypeForMetrics(void* /*t*/, void* retbuf) {
+        return typeForMetrics(retbuf);
+    }
+#endif
+
     const void* gCdpVtable[kCdpClientVtableSlots] = {
-            reinterpret_cast<const void*>(&cdpDtor),                             // 0  dtor
+            reinterpret_cast<const void*>(&cdpDtor), // 0  dtor
+#if NDT_ABI_ITANIUM
+            reinterpret_cast<const void*>(&cdpDtor), //    deleting dtor (Itanium D0)
+#endif
             reinterpret_cast<const void*>(&NativeDevTools::sCdpDispatch),        // 1  DispatchProtocolMessage
             reinterpret_cast<const void*>(&NativeDevTools::sCdpAgentHostClosed), // 2  AgentHostClosed
             reinterpret_cast<const void*>(&cdpMayAttachUrl),                     // 3  MayAttachToURL
@@ -82,16 +105,12 @@ namespace {
 
 } // namespace
 
-void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, void* span) {
+void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg message) {
     auto* c = reinterpret_cast<CdpClient*>(client);
     if (!c || !c->self)
         return;
-    const std::uint8_t* data = nullptr;
-    std::uint64_t       size = 0;
-    if (span) {
-        data = rd<const std::uint8_t*>(span);
-        size = rd<std::uint64_t>(static_cast<const char*>(span) + 8);
-    }
+    const auto*         data = static_cast<const std::uint8_t*>(message.data);
+    const std::uint64_t size = message.size;
     if (!data || !size)
         return;
     const std::string cdp(reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
@@ -142,8 +161,12 @@ void NativeDevTools::setupCdpClient(int pageId, void* pageIswc, void* frontendRf
         }
     }
 
-    void* agentHost = nullptr;
-    mGetOrCreateFor(&agentHost, pageContentWc); // out = scoped_refptr<DevToolsAgentHost>
+    void* agentHost = nullptr; // scoped_refptr<DevToolsAgentHost>; the reference is ours (released on teardown)
+#if NDT_ABI_ITANIUM
+    agentHost = mGetOrCreateFor(pageContentWc);
+#else
+    mGetOrCreateFor(&agentHost, pageContentWc);
+#endif
     if (!agentHost) {
         logWarn("[cdp] GetOrCreateFor returned null");
         return;
@@ -182,8 +205,12 @@ void NativeDevTools::runFrontendJs(void* rfh, const std::string& asciiScript) {
     u16.reserve(asciiScript.size());
     for (const char ch: asciiScript)
         u16.push_back(static_cast<char16_t>(static_cast<unsigned char>(ch)));
-    alignas(8) std::uint8_t cb[16] = {0}; // empty OnceCallback
+#if NDT_CALLBACK_BY_VALUE
+    mExecJs(rfh, &u16, nullptr, 0); // empty OnceCallback passed by value (null BindState); world 0 = main world
+#else
+    alignas(8) std::uint8_t cb[16] = {0}; // empty OnceCallback (caller temp, callee-destroyed)
     mExecJs(rfh, &u16, cb, 0);            // world 0 = main world
+#endif
 }
 
 void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len) {
@@ -192,11 +219,7 @@ void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len
     for (int i = 0; i < mCdpClientN; ++i) {
         auto* c = static_cast<CdpClient*>(mCdpClients[i]);
         if (c && c->pageId == pageId && c->agentHost) {
-            struct Span {
-                const void* data;
-                std::size_t size;
-            } span{data, len};
-            mDispatchProtoSend(c->agentHost, c, &span);
+            mDispatchProtoSend(c->agentHost, c, SpanArg{data, len});
             static int m = 0;
             if (++m <= 3 || m % 500 == 0)
                 logInfo("[cdp] <- frontend #{} ({}B)", m, len);

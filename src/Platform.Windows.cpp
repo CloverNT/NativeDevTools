@@ -22,4 +22,8 @@ void pinSelfModule() {
                          &self);
 }
 
+bool isBrowserProcess() {
+    return true;
+}
+
 } // namespace ndt::platform
