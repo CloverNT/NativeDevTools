@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <CloverNT/API/Logger.hpp>
 #include <CloverNT/API/Memory/Hook.hpp>
@@ -26,19 +27,45 @@ using namespace CloverNT;
 
 class NativeDevTools : public Plugin::PluginBase {
 public:
+    NativeDevTools();
+    ~NativeDevTools();
+
     bool load();
+
+    using ExternalMsgFn    = void(void* user, const char* data, std::size_t size);
+    using ExternalClosedFn = void(void* user);
 
     static void sHostImplDispatch(void* implThis, void* dictValue); // DispatchEmbedderMessage
     static void sHostImplDtor(void* implThis);                      // dtor
 
     static void sCdpDispatch(void* client, void* agentHost, sym::SpanArg message); // DispatchProtocolMessage
     static void sCdpAgentHostClosed(void* client, void* agentHost);                // AgentHostClosed
+    static void sEnumObserverCreated(void* observer, void* agentHost);
+
+    void*              createBrowserAgentHost();
+    void*              getAgentHostForId(std::string_view id);
+    void               materializeAllAgentHosts();
+    std::vector<void*> enumerateAllAgentHosts();
+    std::string        agentHostString(void* host, std::size_t vtOff);
+    std::string        agentHostGurl(void* host, std::size_t vtOff);
+    bool               agentHostBool(void* host, std::size_t vtOff);
+    void*              agentHostPtr(void* host, std::size_t vtOff);
+    void               addRefAgentHost(void* host);
+    void               releaseAgentHost(void* host);
+    const std::string* decodeResource(const std::string& rel);
+
+    void* attachExternalCdpClient(void* agentHost, ExternalMsgFn* onMsg, ExternalClosedFn* onClosed, void* user);
+    void  sendExternalCdp(void* clientHandle, const void* data, std::size_t len);
+    void  teardownExternalCdpClient(void* clientHandle, bool hostAlreadyClosed = false);
 
 private:
     bool  resolveSessionSymbols();
     bool  resolveChannelSymbols();
     bool  resolveAppHandlers();
+    bool  resolveDiscoverySymbols();
     void  installAttachClientHook();
+    void  installChildSessionHooks();
+    void  installDiscoveryHooks();
     void  installDrainHook();
     void  installAttachToAgentHook();
     void  installSetRendererInternalHook();
@@ -49,6 +76,8 @@ private:
     void  installCloseDevToolsHook();
     void  installBundledDataSourceHook();
     void  installF12Hook();
+    void  startRemoteDebuggingServer();
+    void  tryStartRemoteDebuggingOnLoop(void* isolate);
     void  resolveContextEntry();
     bool  resolveHandleScopeLayout();
     void  openHandleScope(void* isolate, void* hsBuf);
@@ -60,7 +89,6 @@ private:
     void  exitNodeContext(void* ctxLocalVal, void* hsBuf);
 
     bool                 loadBundledPak();
-    const std::string*   decodeResource(const std::string& rel);
     std::string          committingUrl(void* navReq) const;
     static std::string   readLibcxxString(const void* strPtr);
     static std::uint32_t valueTag(const void* value);
@@ -75,26 +103,30 @@ private:
     void                 closeDock(int pageId);
     void                 clearHostChannelRfh(void* deadRfh);
 
-    std::uint64_t restoreAttach(void* agentHost, void* client);
-    void          restoreAppHandlers(void* agentHost, void* session);
-    void*         sessionByClient(char* ah, void* client);
-    void          brpAssign(void** dst, void* ptr);
-    void          pushSession(char* ah, void* session);
-    void          emplaceByClient(char* ah, void* client, void* session);
-    void          eraseVec8(char* base, void* val);
-    void          eraseMap16(char* base, void* key);
-    int           unlinkInjectedOn(char* ah, void** outDestroy, int cap);
-    void          destroySession(void* session);
-    bool          isInjectedSession(void* session) const;
-    void          detachClientCleanup(void* agentHost, void* client);
+    bool               attachSessionCommon(void* agentHost, void* session, bool isChildSession);
+    void               setSessionHandlersRenderer(void* session, int processId, void* frameHost);
+    std::uint64_t      restoreAttach(void* agentHost, void* client);
+    bool               restoreInnerAttach(void* agentHost, void* session);
+    void               restoreAppHandlers(void* agentHost, void* session);
+    void*              ensureDefaultTargetFilter();
+    void*              sessionByClient(char* ah, void* client);
+    void               brpAssign(void** dst, void* ptr);
+    void               pushSession(char* ah, void* session);
+    void               emplaceByClient(char* ah, void* client, void* session);
+    void               eraseVec8(char* base, void* val);
+    void               eraseMap16(char* base, void* key);
+    std::vector<void*> unlinkInjectedOn(char* ah);
+    void               destroySession(void* session);
+    bool               isInjectedSession(void* session) const;
+    void               detachClientCleanup(void* agentHost, void* client);
 
     void onAttachToAgent(void* session, void* agent, char forceIo);
     void buildRendererChannel(char* session, void* agent, char forceIo);
 
     void setupCdpClient(int pageId, void* pageIswc, void* frontendRfh);
     void teardownCdpClient(void* pageIswc);
-    void releaseAgentHost(void* host);
     bool hasCdpClientForPage(int pageId) const;
+    void notifyExternalClientHostClosed(void* client);
 
     void* createDevToolsWc(void* pageWc, void* pageIswc, const std::string& url);
     void  createAndDockDevTools(int pageId);
@@ -214,7 +246,28 @@ private:
     sym::ContextExitFn*              mContextExit{};
     sym::GetCurrentEnvFn*            mGetCurrentEnv{};
     sym::GetMainContextFn*           mGetMainContext{};
+    sym::GetEventLoopFn*             mGetEventLoop{};
     std::atomic<void*>               mNodeEnv{nullptr};
+
+    sym::CreateForBrowserFn* mCreateForBrowser{};
+    sym::GetForIdFn*         mGetForId{};
+    sym::DetachInternalFn*   mDetachInternal{};
+    sym::AddAllAgentHostsFn* mAddAllAgentHosts{};
+    sym::WcGetOrCreateForFn* mGetOrCreateWcFor{};
+    sym::AddObserverFn*      mAddObserver{};
+    sym::RemoveObserverFn*   mRemoveObserver{};
+    sym::CreateTargetInfoFn* mCreateTargetInfo{};
+    void*                    mDefaultTargetFilter{};
+#if NDT_ABI_ITANIUM
+    sym::ChildSessionCtorFn*      mChildSessionCtor{};
+    sym::ChildSessionMapIdxFn*    mChildSessionMapIdx{};
+    sym::TargetFilterDefaultFn*   mTargetFilterDefault{};
+    sym::TargetFilterMatchTypeFn* mTargetFilterMatchType{};
+    sym::TargetHostCreatedFn*     mTargetHostCreated{};
+#else
+    sym::TargetFilterCreateFn* mTargetFilterCreate{};
+    sym::TargetFilterMatchFn*  mTargetFilterMatch{};
+#endif
 
     sym::GetOrCreateForFn*    mGetOrCreateFor{};
     sym::DispatchProtoSendFn* mDispatchProtoSend{};
@@ -257,24 +310,32 @@ private:
     std::unique_ptr<Memory::Hook::InlineHandle<sym::BundledStartDataReqFn>>   mBundledHook;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::PreHandleKeyboardFn>>     mF12Hook;
     std::unique_ptr<Memory::Hook::InlineHandle<sym::ContextEnterFn>>          mCtxEnterHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::AddAllAgentHostsFn>>      mAddAllHostsHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::AddObserverFn>>           mAddObserverHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetGetTargetsFn>>      mGetTargetsHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSetDiscoverFn>>     mSetDiscoverHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSessionDetachFn>>   mTargetSessDetachHook;
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSessionDtorFn>>     mTargetSessDtorHook;
+#if NDT_ABI_ITANIUM
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::CreateChildSessionFn>> mChildSessionHook;
+#else
+    std::unique_ptr<Memory::Hook::InlineHandle<sym::InnerAttachClientFn>> mInnerAttachHook;
+#endif
 
+    struct RemoteServerState;
+    std::unique_ptr<RemoteServerState> mRemoteServer;
+    bool                               mRemoteServerWanted{};
 
     struct Injected {
-        char* ah;
-        void* session;
+        char* ah{};
+        void* session{};
+        bool  isChild{};
+        void* boundAgent{};
     };
-    std::array<Injected, 32> mInjected{};
-    int                      mInjN{};
+    std::vector<Injected> mInjected;
 
-    std::array<void*, 32> mSeenAh{};
-    int                   mSeenAhN{};
-    bool                  markSeenAh(void* ah);
-
-    std::array<void*, 16> mHostChannels{};
-    int                   mHostChannelN{};
-
-    std::array<void*, 16> mCdpClients{};
-    int                   mCdpClientN{};
+    std::vector<void*> mHostChannels;
+    std::vector<void*> mCdpClients;
 };
 
 } // namespace ndt

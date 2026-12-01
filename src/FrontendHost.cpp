@@ -104,7 +104,7 @@ std::string NativeDevTools::readLibcxxString(const void* strPtr) {
         data = static_cast<const char*>(strPtr) + 1;
         size = static_cast<std::uint64_t>(flag) >> 1;
     }
-    if (!data || size == 0 || size > 8192)
+    if (!data || size == 0 || size > (16u << 20))
         return {};
     return std::string(data, static_cast<std::size_t>(size));
 }
@@ -298,8 +298,8 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
 bool NativeDevTools::isHostChannel(void* p) const {
     if (!p)
         return false;
-    for (int i = 0; i < mHostChannelN; ++i)
-        if (mHostChannels[i] == p)
+    for (void* ch: mHostChannels)
+        if (ch == p)
             return true;
     return false;
 }
@@ -332,8 +332,8 @@ void NativeDevTools::installFrontendImplDispatchHook() {
 void NativeDevTools::clearHostChannelRfh(void* deadRfh) {
     if (!deadRfh)
         return;
-    for (int i = 0; i < mHostChannelN; ++i) {
-        auto* ch = static_cast<HostChannel*>(mHostChannels[i]);
+    for (void* p: mHostChannels) {
+        auto* ch = static_cast<HostChannel*>(p);
         if (ch && ch->frontendRfh == deadRfh)
             ch->frontendRfh = nullptr;
     }
@@ -402,15 +402,15 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
             logWarn("[frontend] stub vtable identity check failed — skip receiver bind");
         } else {
             const std::string newKey = parseTargetKey(url);
-            for (int i = 0; i < mHostChannelN; ++i) {
-                auto* old = static_cast<HostChannel*>(mHostChannels[i]);
+            for (void* p: mHostChannels) {
+                auto* old = static_cast<HostChannel*>(p);
                 if (old && old->frontendRfh && old->targetKey == newKey)
                     old->frontendRfh = nullptr;
             }
             HostChannel* ch     = nullptr;
             bool         reused = false;
-            for (int i = 0; i < mHostChannelN; ++i) {
-                auto* ex = static_cast<HostChannel*>(mHostChannels[i]);
+            for (void* p: mHostChannels) {
+                auto* ex = static_cast<HostChannel*>(p);
                 if (ex && ex->frontendRfh == nullptr) {
                     ch     = ex;
                     reused = true;
@@ -418,12 +418,8 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
                 }
             }
             if (!ch) {
-                if (mHostChannelN >= static_cast<int>(mHostChannels.size()))
-                    logWarn("[frontend] channel array full, no dead slot — skip");
-                else {
-                    ch                             = new HostChannel{};
-                    mHostChannels[mHostChannelN++] = ch;
-                }
+                ch = new HostChannel{};
+                mHostChannels.push_back(ch);
             }
             if (ch) {
                 ch->implVtable  = gHostImplVtable;
@@ -448,7 +444,7 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
                 logInfo("[frontend] DevToolsFrontendHost receiver bound ({}): target=\"{}\" channels={}",
                         reused ? "reused" : "new",
                         ch->targetKey,
-                        mHostChannelN);
+                        mHostChannels.size());
             }
         }
     } else {
@@ -650,6 +646,7 @@ void NativeDevTools::resolveContextEntry() {
     mContextExit       = reinterpret_cast<ContextExitFn*>(ex(kV8ContextExitExport));
     mGetCurrentEnv     = reinterpret_cast<GetCurrentEnvFn*>(ex(kNodeGetCurrentEnvExport));
     mGetMainContext    = reinterpret_cast<GetMainContextFn*>(ex(kNodeGetMainContextExport));
+    mGetEventLoop      = reinterpret_cast<GetEventLoopFn*>(ex(kNodeGetCurrentEventLoopExport));
 #if NDT_ABI_ITANIUM
     mDeleteExtensions = reinterpret_cast<DeleteExtensionsFn*>(ex(kV8HandleScopeDeleteExtensionsExport));
     const bool scopes = resolveHandleScopeLayout() && mDeleteExtensions;
@@ -675,6 +672,7 @@ void NativeDevTools::resolveContextEntry() {
             if (void* env = mGetCurrentEnv(ctx)) {
                 mNodeEnv.store(env, std::memory_order_relaxed);
                 logInfo("[context] captured node env at load");
+                tryStartRemoteDebuggingOnLoop(iso);
             }
 #if NDT_ABI_ITANIUM
         closeHandleScope(hs);
@@ -687,10 +685,13 @@ void NativeDevTools::resolveContextEntry() {
     auto       hook  = Memory::Hook::Inline::create<ContextEnterFn>(
             reinterpret_cast<Memory::Address>(mContextEnter),
             [this](auto& original, void* ctx) {
-                if (!mNodeEnv.load(std::memory_order_relaxed) && ctx)
-                    if (void* env = mGetCurrentEnv(ctx))
-                        mNodeEnv.store(env, std::memory_order_relaxed);
                 original(ctx);
+                if (!mNodeEnv.load(std::memory_order_relaxed) && ctx)
+                    if (void* env = mGetCurrentEnv(ctx)) {
+                        mNodeEnv.store(env, std::memory_order_relaxed);
+                        if (mIsolateGetCurrent)
+                            tryStartRemoteDebuggingOnLoop(mIsolateGetCurrent());
+                    }
             },
             Memory::Hook::Options{.owner = owner});
     if (!hook) {

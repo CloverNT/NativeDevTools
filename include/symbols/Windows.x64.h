@@ -6,7 +6,7 @@ inline constexpr const char* kModule       = "QQNT.dll";
 inline constexpr const char* kTextSection  = ".text";
 inline constexpr const char* kRdataSection = ".rdata";
 
-#define NDT_HOOK_ATTACH_TO_AGENT_CALL 1
+#define NDT_HOOK_ATTACH_TO_AGENT_CALL 0
 #define NDT_HOOK_FORCE_DETACH_ALL_SESSIONS 0
 #define NDT_HOOK_FH_IMPL_DISPATCH 0
 #define NDT_CALLBACK_BY_VALUE 0
@@ -53,6 +53,8 @@ inline constexpr SignatureView kUpdateRenderer =
 inline constexpr RelRef kAttachToAgentCall = {
         "4C 89 F1 48 89 F2 41 89 D8 E8 ?? ?? ?? ?? 49 83 C7 08 4D 39 E7 75 ??"_sigv,
         10}; // → DevToolsSession::AttachToAgent
+inline constexpr SignatureView kSetRendererInternal =
+        "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 4C 89 CB 44 89 C5 48 89 D6 48 89 CF 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89"_sigv;
 inline constexpr SignatureView kSiehCtor =
         "56 48 83 EC 20 48 89 CE B9 70 00 00 00"_sigv; // ScopedInterfaceEndpointHandle default ctor
 inline constexpr SignatureView kCreatePair =
@@ -212,7 +214,7 @@ inline constexpr std::size_t   kRendererChannelOff  = 0x88; // agent_host embedd
 inline constexpr std::size_t   kAgentProxyOff       = 0xA8; // channel bound DevToolsAgent proxy
 inline constexpr std::uint64_t kSessionSize         = 448;
 inline constexpr std::uint64_t kBrpMask             = 0xFFFFFFFC00000000ULL;
-inline constexpr std::size_t   kSuspendFlagOff      = 0xD0; // session->suspended_sending_messages_to_agent_
+inline constexpr std::size_t   kSuspendFlagOff      = 0xF8; // session->suspended_sending_messages_to_agent_
 
 inline constexpr std::size_t kRecvEcOff    = 0x50; // receiver_.endpoint_client_
 inline constexpr std::size_t kRecvStubOff  = 0x58; // receiver_.stub_
@@ -284,4 +286,38 @@ inline constexpr char kNodeGetCurrentEnvExport[] =
 inline constexpr char kNodeGetMainContextExport[] =
         "?GetMainContext@node@@YA?AV?$Local@VContext@v8@@@v8@@PEAVEnvironment@1@@Z";
 
+
+inline constexpr RelRef kCreateForBrowserCall = {
+        "4C 8D 74 24 ?? 49 89 06 4C 8D 7C 24 ?? 49 89 07 4C 89 F1 31 D2 4D 89 F8 E8 ?? ?? ?? ?? 4C 89 F9 E8"_sigv, 25};
+inline constexpr SignatureView kGetForId =
+        "41 57 41 56 56 57 53 48 83 EC 20 48 89 D7 48 89 CE 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B"_sigv;
+inline constexpr SignatureView kDetachInternal =
+        "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 48 48 89 D7 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 ?? 48 8D 5A"_sigv;
+inline constexpr RelRef kAddAllAgentHostsCall = {
+        "EB ?? 0F 57 C0 48 8D 5C 24 ?? 0F 29 03 48 C7 43 10 00 00 00 00 48 89 D9 E8 ?? ?? ?? ?? 4C 8B 23 4C"_sigv, 25};
+inline constexpr SignatureView kAddObserver =
+        "56 57 53 48 83 EC 20 48 89 CE 48 8B 01 48 8B 40 08 FF 15 ?? ?? ?? ?? 84 C0 0F 85 93"_sigv;
+inline constexpr SignatureView kRemoveObserver =
+        "56 57 48 83 EC 28 48 89 CE 48 8B 01 48 8B 40 08 FF 15 ?? ?? ?? ?? 84 C0 75 ?? 8B 05"_sigv;
+inline constexpr RelRef kInnerAttachClientCall = {
+        "D2 FD 4C 89 E1 E8 ?? ?? ?? ?? 48 8D 94 24 88 00 00 00 48 89 3A 4C 89 F9 E8 ?? ?? ?? ?? 84 C0 75 ??"_sigv, 25};
+inline constexpr SignatureView kTargetSessionDetach =
+        "41 57 41 56 56 57 53 48 83 EC 70 ?? D3 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 ?? 48"_sigv;
+inline constexpr SignatureView kTargetSessionDtor =
+        "56 57 53 48 83 EC 20 48 89 CE 48 8D 05 ?? ?? ?? ?? 48 89 01 48 8B 49 10 48 85 C9 74"_sigv;
+inline constexpr SignatureView kTargetGetTargets =
+        "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 78 ?? 89 C7 48 89 D6 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 ?? 83 79 ??"_sigv;
+inline constexpr RelRef kTargetFilterCreateCall = {
+        "00 00 00 00 48 8D 54 24 ?? 48 89 02 4C 8D 74 24 ?? 4C 89 F1 E8 ?? ?? ?? ?? 4D 8B 36 4D"_sigv, 21};
+inline constexpr RelRef kTargetFilterMatchCall = {
+        "84 85 00 00 00 48 8B 55 00 4C 89 F1 E8 ?? ?? ?? ?? 84 C0 74 ?? 4C 8B 2B 48 8B 55 00"_sigv, 13};
+inline constexpr RelRef kCreateTargetInfoCall = {
+        "84 85 00 00 00 48 8B 55 00 4C 89 F1 E8 ?? ?? ?? ?? 84 C0 74 ?? 4C 8B 2B 48 8B 55 00 4C 89 E1 E8 ?? ?? ?? ?? 49 8B 45 08"_sigv,
+        32};
+inline constexpr SignatureView kTargetSetDiscover =
+        "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88 00 00 00 4C 89 CF 48 89 D6 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 84 24 80 00 00 00 83"_sigv;
+inline constexpr SignatureView kGetOrCreateWcFor =
+        "56 57 48 83 EC 28 48 89 CE E8 ?? ?? ?? ?? 48 89 C7 48 85 C0 74 ?? 48 89 F8 48 83 C4 28 5F 5E C3 B9 B8 01 00 00 E8 ?? ?? ?? ?? 48 89 C7 48 89 C1"_sigv;
+inline constexpr char kNodeGetCurrentEventLoopExport[] =
+        "?GetCurrentEventLoop@node@@YAPEAUuv_loop_s@@PEAVIsolate@v8@@@Z";
 } // namespace ndt::sym

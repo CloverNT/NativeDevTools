@@ -32,6 +32,7 @@ add_library(${PROJECT_NAME} SHARED
         src/RendererChannel.cpp
         src/FrontendHost.cpp
         src/CdpClient.cpp
+        src/RemoteDebuggingServer.cpp
         src/NativeWc.cpp
         src/DevToolsDataSource.cpp
         $<$<PLATFORM_ID:Windows>:src/Platform.Windows.cpp>

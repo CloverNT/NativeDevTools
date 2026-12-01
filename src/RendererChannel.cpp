@@ -6,18 +6,65 @@ namespace ndt {
 
 using namespace sym;
 
+namespace {
+
+    void virtualDelete(void* obj) {
+        if (!obj)
+            return;
+        void** vt = *reinterpret_cast<void***>(obj);
+        if (!vt)
+            return;
+#if NDT_ABI_ITANIUM
+        reinterpret_cast<void (*)(void*)>(vt[1])(obj);
+#else
+        reinterpret_cast<void (*)(void*, int)>(vt[0])(obj, 1);
+#endif
+    }
+
+} // namespace
+
 void NativeDevTools::releaseSieh(void** handle) {
     if (mSiehDtor && handle && *handle)
         mSiehDtor(handle);
 }
 
 void NativeDevTools::onAttachToAgent(void* session, void* agent, char forceIo) {
-    char* s = static_cast<char*>(session);
-    if (rd(s + kRecvEcOff))
-        return; // already attached
-    if (!agent)
-        return; // renderer frame not ready
+    if (!session || !agent)
+        return;
+    char*     s       = static_cast<char*>(session);
+    Injected* tracked = nullptr;
+    for (auto& slot: mInjected) {
+        if (slot.session == session) {
+            tracked = &slot;
+            break;
+        }
+    }
+    if (rd(s + kRecvEcOff)) {
+        if (!tracked || tracked->boundAgent == agent)
+            return; // already attached to this exact Blink DevToolsAgent
+        // Cross-process navigation: tear down stale Mojo bindings before re-attaching to the new agent
+        if (void* sp = rd(s + kSessProxyOff)) {
+            *reinterpret_cast<void**>(s + kSessProxyOff) = nullptr;
+            virtualDelete(sp);
+        }
+        if (void* sec = rd(s + kSessEcOff)) {
+            *reinterpret_cast<void**>(s + kSessEcOff) = nullptr;
+            virtualDelete(sec);
+        }
+        if (void* rec = rd(s + kRecvEcOff)) {
+            *reinterpret_cast<void**>(s + kRecvEcOff) = nullptr;
+            virtualDelete(rec);
+        }
+        if (!rd(s + kIoBaseOff)) {
+            if (void* ip = rd(s + kIoProxyOff)) {
+                *reinterpret_cast<void**>(s + kIoProxyOff) = nullptr;
+                virtualDelete(ip);
+            }
+        }
+    }
     buildRendererChannel(s, agent, forceIo);
+    if (tracked)
+        tracked->boundAgent = agent;
 }
 
 void NativeDevTools::buildRendererChannel(char* session, void* agent, char forceIo) {
@@ -68,15 +115,28 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     std::uint64_t pipe0 = 0, pipe1 = 0;
     if (mMojoCreatePipe(nullptr, &pipe0, &pipe1) != 0)
         return;
-    std::uint64_t ioRemoteState[2] = {pipe0, 0};
-    mIoBind(session + kIoBaseOff, ioRemoteState, nullptr);
+    if (!rd(session + kIoBaseOff)) {
+        if (!rd(session + kIoBaseOff + 16)) {
+            std::uint64_t ioRemoteState[2] = {pipe0, 0};
+            mIoBind(session + kIoBaseOff, ioRemoteState, nullptr);
+        } else {
+            *reinterpret_cast<std::uint64_t*>(session + kIoBaseOff + 16) = pipe0;
+        }
+    }
     std::uint64_t ioHolder[4] = {pipe1, 0, 0, 0};
 
-    void*        sessArg       = hSessPass;
-    void*        statePtr      = nullptr;
-    std::uint8_t scriptStr[24] = {0};
-    std::uint8_t sessIdStr[24] = {0};
-    mAttachSend(agent, &hostPending, &sessArg, ioHolder, &statePtr, scriptStr, 0, 1, sessIdStr, 0);
+    void* sessArg  = hSessPass;
+    void* statePtr = nullptr;
+    mAttachSend(agent,
+                &hostPending,
+                &sessArg,
+                ioHolder,
+                &statePtr,
+                session + kScriptToEvalOff,
+                0,
+                1,
+                session + kSessionIdOff,
+                0);
     releaseSieh(&hostPending.handle);
     releaseSieh(&sessArg);
 

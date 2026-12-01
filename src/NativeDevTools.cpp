@@ -242,14 +242,21 @@ bool NativeDevTools::load() {
     if (!mRendererChannel)
         logWarn("renderer channel unavailable — session bookkeeping only");
 
-    installDrainHook();             // unlink injected sessions before the close storm
-    installDetachHook();            // rebuild the gutted DetachClient cleanup
-    installAutoAttachWiringFix();   // auto_attacher fix (setAutoAttach)
-    installReadyToCommitHook();     // rebuild DevToolsFrontendHost::Create
-    installCloseDevToolsHook();     // close funnel, CDP teardown before native teardown
-    installBundledDataSourceHook(); // devtools:// bundled resource supply
-    installF12Hook();               // F12 toggle devtools
+    installDrainHook();         // unlink injected sessions before the close storm
+    installDetachHook();        // rebuild the gutted DetachClient cleanup
+    installChildSessionHooks(); // restore InnerAttachClient / child session attach & detach
+    if (resolveDiscoverySymbols())
+        installDiscoveryHooks(); // restore AddObserver / GetTargets / SetDiscoverTargets
+    else
+        logWarn("discovery symbols incomplete — Target discovery hooks partially disabled");
+    if (!mAttachSessionFull)
+        installAutoAttachWiringFix(); // legacy fallback only when RFDAH::AttachSession is unavailable
+    installReadyToCommitHook();       // rebuild DevToolsFrontendHost::Create
+    installCloseDevToolsHook();       // close funnel, CDP teardown before native teardown
+    installBundledDataSourceHook();   // devtools:// bundled resource supply
+    installF12Hook();                 // F12 toggle devtools
     installAttachClientHook();
+    startRemoteDebuggingServer(); // native-backed CDP / MCP remote debugging server
     return true;
 }
 
@@ -282,10 +289,8 @@ void NativeDevTools::installDrainHook() {
     auto       hook  = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
             entry,
             [this](auto& original, void* ah, void* out) -> void* {
-                void*     collected[8];
-                const int n = unlinkInjectedOn(static_cast<char*>(ah), collected, 8);
-                for (int i = 0; i < n; ++i)
-                    destroySession(collected[i]);
+                for (void* s: unlinkInjectedOn(static_cast<char*>(ah)))
+                    destroySession(s);
                 return original(ah, out);
             },
             Memory::Hook::Options{.owner = owner});
@@ -303,10 +308,8 @@ void NativeDevTools::installDrainHook() {
     auto vhook = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
             virt,
             [this](auto& original, void* ah, void* out) -> void* {
-                void*     collected[8];
-                const int n = unlinkInjectedOn(static_cast<char*>(ah), collected, 8);
-                for (int i = 0; i < n; ++i)
-                    destroySession(collected[i]);
+                for (void* s: unlinkInjectedOn(static_cast<char*>(ah)))
+                    destroySession(s);
                 return original(ah, out);
             },
             Memory::Hook::Options{.owner = owner});
@@ -352,12 +355,21 @@ void NativeDevTools::installSetRendererInternalHook() {
             entry,
             [this](auto& original, void* channel, void* agent, int processId, void* rfh, int forceIo) -> void {
                 original(channel, agent, processId, rfh, forceIo);
-                if (!channel || !agent)
+                if (!channel)
                     return;
-                char* const ah = static_cast<char*>(rd(static_cast<char*>(channel) + 8)); // channel->owner_
-                for (int i = 0; i < mInjN; ++i)
-                    if (mInjected[i].ah == ah && mInjected[i].session)
-                        onAttachToAgent(mInjected[i].session, agent, static_cast<char>(forceIo & 1));
+                const char* ch  = static_cast<const char*>(channel);
+                char* const ah  = static_cast<char*>(rd(ch + 8)); // channel->owner_
+                const char  fio = ((forceIo & 1) != 0 || rd(ch + sym::kChannelAgentPtrOff) != nullptr)
+                                          ? char{1}
+                                          : (*reinterpret_cast<const char*>(ch + sym::kChannelForceIoOff) & 1);
+                for (auto& slot: mInjected) {
+                    if (slot.ah == ah && slot.session) {
+                        if (!agent)
+                            slot.boundAgent = nullptr;
+                        else
+                            onAttachToAgent(slot.session, agent, fio);
+                    }
+                }
             },
             Memory::Hook::Options{.owner = owner});
     if (!hook) {

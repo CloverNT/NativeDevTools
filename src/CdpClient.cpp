@@ -1,5 +1,7 @@
 #include "NativeDevTools.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,17 +15,20 @@ using namespace sym;
 namespace {
 
     struct CdpClient {
-        const void*     vtable; // DevToolsAgentHostClient vtable
-        NativeDevTools* self;
-        int             pageId;      // inspected page webContents id
-        void*           agentHost;   // DevToolsAgentHost*
-        void*           frontendRfh; // frontend RFH
-        void*           pageIswc;    // inspected page ISWC
+        const void*                       vtable; // DevToolsAgentHostClient vtable
+        NativeDevTools*                   self;
+        int                               pageId;      // >=0 for docked frontend, -1 for external WS/MCP client
+        void*                             agentHost;   // DevToolsAgentHost* (+1 ref owned by this client)
+        void*                             frontendRfh; // frontend RFH (docked only)
+        void*                             pageIswc;    // inspected page ISWC (docked only)
+        NativeDevTools::ExternalMsgFn*    onMessage;
+        NativeDevTools::ExternalClosedFn* onClosed;
+        void*                             user;
     };
 
     void* cdpDtor(void* thisp, unsigned int /*flags*/) {
         return thisp;
-    } // lifetime is ours; never delete (MSVC scalar deleting dtor / Itanium D1 and D0 — the flag is ignored)
+    }
     char cdpMayAttachUrl(void* /*t*/) {
         return 1;
     }
@@ -43,12 +48,10 @@ namespace {
         return 1;
     }
     char cdpUsesBinary(void* /*t*/) {
-        return 0;
-    } // JSON text CDP
+        return 0; // JSON UTF-8 text CDP
+    }
 
-    // Virtuals returning a class: MSVC passes the hidden result pointer after this, Itanium passes it before.
     void* navInitiatorOrigin(void* retbuf) {
-        // std::optional<url::Origin> = {Origin (80 bytes), engaged flag @ +80}: return std::nullopt.
         if (retbuf) {
             *static_cast<std::uint64_t*>(retbuf)   = 0;
             static_cast<std::uint8_t*>(retbuf)[80] = 0;
@@ -60,7 +63,7 @@ namespace {
         auto* r = static_cast<std::uint8_t*>(retbuf);
         for (int i = 0; i < 24; ++i)
             r[i] = 0;
-        r[0] = static_cast<std::uint8_t>(5u << 1); // SSO, size = 5
+        r[0] = static_cast<std::uint8_t>(5u << 1);
         r[1] = 'O';
         r[2] = 't';
         r[3] = 'h';
@@ -86,21 +89,21 @@ namespace {
 #endif
 
     const void* gCdpVtable[kCdpClientVtableSlots] = {
-            reinterpret_cast<const void*>(&cdpDtor), // 0  dtor
+            reinterpret_cast<const void*>(&cdpDtor),
 #if NDT_ABI_ITANIUM
-            reinterpret_cast<const void*>(&cdpDtor), //    deleting dtor (Itanium D0)
+            reinterpret_cast<const void*>(&cdpDtor),
 #endif
-            reinterpret_cast<const void*>(&NativeDevTools::sCdpDispatch),        // 1  DispatchProtocolMessage
-            reinterpret_cast<const void*>(&NativeDevTools::sCdpAgentHostClosed), // 2  AgentHostClosed
-            reinterpret_cast<const void*>(&cdpMayAttachUrl),                     // 3  MayAttachToURL
-            reinterpret_cast<const void*>(&cdpMayAttachRfh),                     // 4  MayAttachToRenderFrameHost
-            reinterpret_cast<const void*>(&cdpIsTrusted),                        // 5  IsTrusted
-            reinterpret_cast<const void*>(&cdpMayReadLocal),                     // 6  MayReadLocalFiles
-            reinterpret_cast<const void*>(&cdpMayWriteLocal),                    // 7  MayWriteLocalFiles
-            reinterpret_cast<const void*>(&cdpAllowUnsafe),                      // 8  AllowUnsafeOperations
-            reinterpret_cast<const void*>(&cdpNavInitiatorOrigin), // 9  GetNavigationInitiatorOrigin(sret)
-            reinterpret_cast<const void*>(&cdpUsesBinary),         // 10 UsesBinaryProtocol
-            reinterpret_cast<const void*>(&cdpTypeForMetrics),     // 11 GetTypeForMetrics(sret)
+            reinterpret_cast<const void*>(&NativeDevTools::sCdpDispatch),
+            reinterpret_cast<const void*>(&NativeDevTools::sCdpAgentHostClosed),
+            reinterpret_cast<const void*>(&cdpMayAttachUrl),
+            reinterpret_cast<const void*>(&cdpMayAttachRfh),
+            reinterpret_cast<const void*>(&cdpIsTrusted),
+            reinterpret_cast<const void*>(&cdpMayReadLocal),
+            reinterpret_cast<const void*>(&cdpMayWriteLocal),
+            reinterpret_cast<const void*>(&cdpAllowUnsafe),
+            reinterpret_cast<const void*>(&cdpNavInitiatorOrigin),
+            reinterpret_cast<const void*>(&cdpUsesBinary),
+            reinterpret_cast<const void*>(&cdpTypeForMetrics),
     };
 
 } // namespace
@@ -113,9 +116,14 @@ void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg mes
     const std::uint64_t size = message.size;
     if (!data || !size)
         return;
+
+    if (c->onMessage) {
+        c->onMessage(c->user, reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
+        return;
+    }
+
     const std::string cdp(reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
-    // Deliver to the current live frame (not a cached RFH, which reload can dangle).
-    void* const fresh = c->self->freshFrontendRfh(c->pageIswc);
+    void* const       fresh = c->self->freshFrontendRfh(c->pageIswc);
     if (fresh) {
         std::string script = "DevToolsAPI.dispatchMessage(";
         script += nlohmann::json(cdp).dump(-1, ' ', true);
@@ -135,33 +143,53 @@ void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg mes
 
 void NativeDevTools::sCdpAgentHostClosed(void* client, void* /*agentHost*/) {
     auto* c = reinterpret_cast<CdpClient*>(client);
-    if (c && c->self)
-        c->self->logInfo("[cdp] AgentHostClosed (page={} client={})", c->pageId, client);
+    if (!c || !c->self)
+        return;
+    c->self->logInfo("[cdp] AgentHostClosed (page={} client={})", c->pageId, client);
+    if (c->onClosed) {
+        auto* fn    = c->onClosed;
+        void* user  = c->user;
+        c->onClosed = nullptr;
+        fn(user);
+    }
+}
+
+void NativeDevTools::notifyExternalClientHostClosed(void* client) {
+    if (!client)
+        return;
+    for (void* p: mCdpClients) {
+        if (p == client) {
+            auto* c = static_cast<CdpClient*>(p);
+            if (c->onMessage && c->onClosed) {
+                auto* fn    = c->onClosed;
+                void* user  = c->user;
+                c->onClosed = nullptr;
+                fn(user);
+            }
+            return;
+        }
+    }
 }
 
 void NativeDevTools::setupCdpClient(int pageId, void* pageIswc, void* frontendRfh) {
     if (!mCdp || pageId < 0 || !pageIswc)
         return;
-    if (mCdpClientN >= static_cast<int>(mCdpClients.size())) {
-        logWarn("[cdp] client slots full");
-        return;
-    }
 
     void* pageContentWc = rd(static_cast<char*>(pageIswc) + kIswcWebContentsOff);
     if (!pageContentWc) {
         logWarn("[cdp] page content wc null — skip");
         return;
     }
-    for (int i = 0; i < mCdpClientN; ++i) {
-        auto* ex = static_cast<CdpClient*>(mCdpClients[i]);
-        if (ex && ex->pageId == pageId) {
+    for (void* p: mCdpClients) {
+        auto* ex = static_cast<CdpClient*>(p);
+        if (ex && ex->onMessage == nullptr && ex->pageId == pageId) {
             ex->frontendRfh = frontendRfh;
             logDebug("[cdp] page={} already attached — refreshed frontendRfh", pageId);
             return;
         }
     }
 
-    void* agentHost = nullptr; // scoped_refptr<DevToolsAgentHost>; the reference is ours (released on teardown)
+    void* agentHost = nullptr;
 #if NDT_ABI_ITANIUM
     agentHost = mGetOrCreateFor(pageContentWc);
 #else
@@ -172,21 +200,78 @@ void NativeDevTools::setupCdpClient(int pageId, void* pageIswc, void* frontendRf
         return;
     }
 
-    auto* c                    = new CdpClient{};
-    c->vtable                  = gCdpVtable;
-    c->self                    = this;
-    c->pageId                  = pageId;
-    c->agentHost               = agentHost;
-    c->frontendRfh             = frontendRfh;
-    c->pageIswc                = pageIswc;
-    mCdpClients[mCdpClientN++] = c;
+    auto* c        = new CdpClient{};
+    c->vtable      = gCdpVtable;
+    c->self        = this;
+    c->pageId      = pageId;
+    c->agentHost   = agentHost;
+    c->frontendRfh = frontendRfh;
+    c->pageIswc    = pageIswc;
+    mCdpClients.push_back(c);
 
     mAttachClientCall(agentHost, c);
-    logInfo("[cdp] client attached: page={} agentHost={} client={} rfh={}",
+    logInfo("[cdp] frontend client attached: page={} agentHost={} client={} rfh={}",
             pageId,
             agentHost,
             static_cast<void*>(c),
             frontendRfh);
+}
+
+void* NativeDevTools::attachExternalCdpClient(void*             agentHost,
+                                              ExternalMsgFn*    onMsg,
+                                              ExternalClosedFn* onClosed,
+                                              void*             user) {
+    if (!mCdp || !agentHost || !onMsg)
+        return nullptr;
+
+    addRefAgentHost(agentHost);
+    auto* c      = new CdpClient{};
+    c->vtable    = gCdpVtable;
+    c->self      = this;
+    c->pageId    = -1;
+    c->agentHost = agentHost;
+    c->onMessage = onMsg;
+    c->onClosed  = onClosed;
+    c->user      = user;
+    mCdpClients.push_back(c);
+
+    if (!mAttachClientCall(agentHost, c)) {
+        std::erase(mCdpClients, static_cast<void*>(c));
+        delete c;
+        releaseAgentHost(agentHost);
+        logWarn("[cdp] external AttachClient rejected for agentHost={}", agentHost);
+        return nullptr;
+    }
+    logInfo("[cdp] external client attached: agentHost={} client={}", agentHost, static_cast<void*>(c));
+    return c;
+}
+
+void NativeDevTools::sendExternalCdp(void* clientHandle, const void* data, std::size_t len) {
+    if (!mDispatchProtoSend || !clientHandle || !data || !len)
+        return;
+    auto* c = static_cast<CdpClient*>(clientHandle);
+    if (c->agentHost)
+        mDispatchProtoSend(c->agentHost, c, SpanArg{data, len});
+}
+
+void NativeDevTools::teardownExternalCdpClient(void* clientHandle, bool hostAlreadyClosed) {
+    if (!clientHandle)
+        return;
+    auto it = std::find(mCdpClients.begin(), mCdpClients.end(), clientHandle);
+    if (it == mCdpClients.end())
+        return;
+    mCdpClients.erase(it);
+
+    auto* c          = static_cast<CdpClient*>(clientHandle);
+    c->onMessage     = nullptr;
+    c->onClosed      = nullptr;
+    void* const host = c->agentHost;
+    c->agentHost     = nullptr;
+    if (host && !hostAlreadyClosed)
+        detachClientCleanup(host, c);
+    delete c;
+    if (host)
+        releaseAgentHost(host);
 }
 
 void* NativeDevTools::freshFrontendRfh(void* pageIswc) {
@@ -195,7 +280,7 @@ void* NativeDevTools::freshFrontendRfh(void* pageIswc) {
     void* devWc = rd(static_cast<char*>(pageIswc) + kIswcManagedDevtoolsOff);
     if (!devWc)
         return nullptr;
-    return rd(static_cast<char*>(devWc) + kWcPrimaryMainFrameOff); // may be null during a load gap
+    return rd(static_cast<char*>(devWc) + kWcPrimaryMainFrameOff);
 }
 
 void NativeDevTools::runFrontendJs(void* rfh, const std::string& asciiScript) {
@@ -206,19 +291,19 @@ void NativeDevTools::runFrontendJs(void* rfh, const std::string& asciiScript) {
     for (const char ch: asciiScript)
         u16.push_back(static_cast<char16_t>(static_cast<unsigned char>(ch)));
 #if NDT_CALLBACK_BY_VALUE
-    mExecJs(rfh, &u16, nullptr, 0); // empty OnceCallback passed by value (null BindState); world 0 = main world
+    mExecJs(rfh, &u16, nullptr, 0);
 #else
-    alignas(8) std::uint8_t cb[16] = {0}; // empty OnceCallback (caller temp, callee-destroyed)
-    mExecJs(rfh, &u16, cb, 0);            // world 0 = main world
+    alignas(8) std::uint8_t cb[16] = {0};
+    mExecJs(rfh, &u16, cb, 0);
 #endif
 }
 
 void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len) {
     if (!mDispatchProtoSend || !data || !len)
         return;
-    for (int i = 0; i < mCdpClientN; ++i) {
-        auto* c = static_cast<CdpClient*>(mCdpClients[i]);
-        if (c && c->pageId == pageId && c->agentHost) {
+    for (void* p: mCdpClients) {
+        auto* c = static_cast<CdpClient*>(p);
+        if (c && c->onMessage == nullptr && c->pageId == pageId && c->agentHost) {
             mDispatchProtoSend(c->agentHost, c, SpanArg{data, len});
             static int m = 0;
             if (++m <= 3 || m % 500 == 0)
@@ -226,15 +311,15 @@ void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len
             return;
         }
     }
-    logWarn("[cdp] sendCdpToPage: page={} has no client", pageId);
+    logWarn("[cdp] sendCdpToPage: page={} has no frontend client", pageId);
 }
 
 bool NativeDevTools::hasCdpClientForPage(int pageId) const {
     if (pageId < 0)
         return false;
-    for (int i = 0; i < mCdpClientN; ++i) {
-        auto* c = static_cast<CdpClient*>(mCdpClients[i]);
-        if (c && c->pageId == pageId)
+    for (void* p: mCdpClients) {
+        auto* c = static_cast<CdpClient*>(p);
+        if (c && c->onMessage == nullptr && c->pageId == pageId)
             return true;
     }
     return false;
@@ -243,17 +328,16 @@ bool NativeDevTools::hasCdpClientForPage(int pageId) const {
 void NativeDevTools::teardownCdpClient(void* pageIswc) {
     if (!pageIswc)
         return;
-    for (int i = 0; i < mCdpClientN; ++i) {
-        auto* c = static_cast<CdpClient*>(mCdpClients[i]);
-        if (!c || c->pageIswc != pageIswc)
+    for (auto it = mCdpClients.begin(); it != mCdpClients.end(); ++it) {
+        auto* c = static_cast<CdpClient*>(*it);
+        if (!c || c->onMessage != nullptr || c->pageIswc != pageIswc)
             continue;
         const int   pid     = c->pageId;
         void* const deadRfh = c->frontendRfh;
         void* const host    = c->agentHost;
+        mCdpClients.erase(it);
         if (host)
             detachClientCleanup(host, c);
-        mCdpClients[i]           = mCdpClients[--mCdpClientN];
-        mCdpClients[mCdpClientN] = nullptr;
         delete c;
         if (host)
             releaseAgentHost(host);
@@ -264,19 +348,32 @@ void NativeDevTools::teardownCdpClient(void* pageIswc) {
     }
 }
 
-void NativeDevTools::releaseAgentHost(void* host) {
+void NativeDevTools::addRefAgentHost(void* host) {
     if (!host)
         return;
     auto* rc = reinterpret_cast<std::int32_t*>(static_cast<char*>(host) + kAgentHostRefCountOff);
-    if (*rc <= 0) {
-        logWarn("[cdp] agent host ref_count={} (<=0) — not releasing", *rc);
+    std::atomic_ref<std::int32_t>(*rc).fetch_add(1, std::memory_order_relaxed);
+}
+
+void NativeDevTools::releaseAgentHost(void* host) {
+    if (!host)
+        return;
+    auto*              rc  = reinterpret_cast<std::int32_t*>(static_cast<char*>(host) + kAgentHostRefCountOff);
+    const std::int32_t old = std::atomic_ref<std::int32_t>(*rc).fetch_sub(1, std::memory_order_acq_rel);
+    if (old <= 0) {
+        logWarn("[cdp] agent host ref_count={} (<=0) — not deleting", old);
         return;
     }
-    if (--(*rc) != 0)
+    if (old != 1)
         return;
-    void** vt       = *reinterpret_cast<void***>(host);
-    auto   destruct = reinterpret_cast<void (*)(void*, int)>(vt[kAgentHostDeleteDtorVtOff / sizeof(void*)]);
+    void** vt = *reinterpret_cast<void***>(host);
+#if NDT_ABI_ITANIUM
+    auto destruct = reinterpret_cast<void (*)(void*)>(vt[kAgentHostDeleteDtorVtOff / sizeof(void*)]);
+    destruct(host);
+#else
+    auto destruct = reinterpret_cast<void (*)(void*, int)>(vt[kAgentHostDeleteDtorVtOff / sizeof(void*)]);
     destruct(host, 1);
+#endif
     logInfo("[cdp] agent host last ref released -> deleted host={}", host);
 }
 

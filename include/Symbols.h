@@ -145,17 +145,86 @@ using HandleScopeDtorFn   = void(void*);
 using ContextEnterFn      = void(void*); // this = context Local value
 using ContextExitFn       = void(void*);
 using GetCurrentEnvFn     = void*(void*);       // node::GetCurrentEnvironment(Local<Context>) -> Environment*
+using GetEventLoopFn      = void*(void*);       // node::GetCurrentEventLoop(v8::Isolate*) -> uv_loop_t*
 using DeleteExtensionsFn  = void(void*, void*); // v8::HandleScope::DeleteExtensions(scope, isolate)
 
+using DetachInternalFn      = void(void*, void*);      // DevToolsAgentHostImpl::DetachInternal(host, session)
+using HandlerSetRendererFn  = void(void*, int, void*); // DevToolsDomainHandler::SetRenderer(this, process_id, rfh)
+using AddAllAgentHostsFn    = void(void*);             // RFDAH::AddAllAgentHosts(&DevToolsAgentHost::List)
+using WcGetOrCreateForFn    = void*(void*);            // WCDAH::GetOrCreateFor(content::WebContents*)
+using AddObserverFn         = void(void*);             // DevToolsAgentHost::AddObserver(observer)
+using RemoveObserverFn      = void(void*);             // DevToolsAgentHost::RemoveObserver(observer)
+using TargetSessionDetachFn = void(void*, char);       // TargetHandler::Session::Detach(session, host_closed)
+using TargetSessionDtorFn   = void(void*);             // TargetHandler::Session::~Session(session)
+using CreateTargetInfoFn    = void*(void*, void*);     // CreateTargetInfo(&out_uptr, agent_host)
+
+inline constexpr std::size_t kAhIsAttachedVtOff     = 0x18;
+inline constexpr std::size_t kAhGetIdVtOff          = 0x30;
+inline constexpr std::size_t kAhGetParentIdVtOff    = 0x38;
+inline constexpr std::size_t kAhGetWebContentsVtOff = 0x60;
+inline constexpr std::size_t kAhGetTypeVtOff        = 0x80;
+inline constexpr std::size_t kAhGetTitleVtOff       = 0x88;
+inline constexpr std::size_t kAhGetDescriptionVtOff = 0x90;
+inline constexpr std::size_t kAhGetUrlVtOff         = 0x98;
+inline constexpr std::size_t kAhGetFaviconUrlVtOff  = 0xA0;
+inline constexpr std::size_t kAhGetFrontendUrlVtOff = 0xA8;
+inline constexpr std::size_t kAhActivateVtOff       = 0xB0;
+inline constexpr std::size_t kAhReloadVtOff         = 0xB8;
+inline constexpr std::size_t kAhCloseVtOff          = 0xC0;
+inline constexpr std::size_t kAhAttachSessionVtOff  = kAgentHostDeleteDtorVtOff + 0x40;
+inline constexpr std::size_t kAhDetachSessionVtOff  = kAgentHostDeleteDtorVtOff + 0x48;
+inline constexpr std::size_t kAhUpdateRendererVtOff = kAgentHostDeleteDtorVtOff + 0x50;
+
+inline constexpr std::size_t kTargetSessionHostOff = 0x10;
+inline constexpr std::size_t kChannelAgentPtrOff   = 0x90;  // DevToolsRendererChannel::agent_ptr_ (worker remote)
+inline constexpr std::size_t kChannelProcessIdOff  = 0xB0;  // DevToolsRendererChannel::child_process_id_
+inline constexpr std::size_t kChannelFrameHostOff  = 0xB8;  // DevToolsRendererChannel::frame_host_
+inline constexpr std::size_t kChannelForceIoOff    = 0xE0;  // DevToolsRendererChannel::force_using_io_
+inline constexpr std::size_t kSessionHandlersOff   = 0xD8;  // DevToolsSession::handlers_ {begin, end, cap}
+inline constexpr std::size_t kSessionIdOff         = 0x30;  // DevToolsSession::session_id_ (std::string, 48)
+inline constexpr std::size_t kScriptToEvalOff      = 0x138; // DevToolsSession::script_to_evaluate_on_load_ (312)
+inline constexpr std::size_t kChildSessionsMapOff  = 0x150; // DevToolsSession::child_sessions_ (336)
+inline constexpr std::size_t kSessionThrottleOff   = 0x168; // DevToolsSession::resume_callback_ (360)
+inline constexpr std::size_t kIoProxyOff           = kIoBaseOff + 0x28;
+
 #if NDT_ABI_ITANIUM
+inline constexpr std::size_t kHandlerSetRendererVtOff    = 0x10;
+inline constexpr std::size_t kAhObserverVtableSlots      = 9;
+inline constexpr std::size_t kTargetHandlerObserverOff   = 0x30;
+inline constexpr std::size_t kTargetHandlerAccessModeOff = 0x50;
+inline constexpr std::size_t kTargetHandlerFilterOff     = 0xE0;
+
 using FromOrCreateFn             = TwoWords(void*, void*); // gin::Handle<WebContents>{wrapper, raw_ptr} in RAX:RDX
 using GetOrCreateForFn           = void*(void*);           // scoped_refptr<DevToolsAgentHost> in RAX
+using CreateForBrowserFn         = void*(void*, void*);    // (tethering, &socket_cb) -> DevToolsAgentHost* (+1 ref)
+using GetForIdFn                 = void*(const void*);     // (&id_str) -> DevToolsAgentHost* (+1 ref)
+using CreateChildSessionFn       = void*(void*, const void*, void*, void*, std::uint32_t, void*);
+using ChildSessionCtorFn         = void(void*, void*, const void*, void*, std::uint32_t);
+using ChildSessionMapIdxFn       = void**(void*, const void*);
+using TargetGetTargetsFn         = void*(void*, void*, void**, void**);
+using TargetSetDiscoverFn        = void*(void*, void*, char, void**);
+using TargetFilterDefaultFn      = void*(void**);
+using TargetFilterMatchTypeFn    = char(void*, const char*, std::size_t);
+using TargetHostCreatedFn        = void(void*, void*);
 using LoadUrlWithParamsFn        = TwoWords(void*, void*); // (navctrl, &LoadURLParams) -> WeakPtr in RAX:RDX
 using IsolateGetCurrentContextFn = void*(void*);           // (isolate) -> Local<Context> in RAX
 using GetMainContextFn           = void*(void*);           // (Environment*) -> Local<Context> in RAX
 #else
-using FromOrCreateFn             = void(void*, void*, void*); // (&gin::Handle sret 16B, isolate, wc)
-using GetOrCreateForFn           = void(void*, void*);        // (&scoped_refptr out, content::WebContents*)
+inline constexpr std::size_t kHandlerSetRendererVtOff    = 0x08;
+inline constexpr std::size_t kAhObserverVtableSlots      = 8;
+inline constexpr std::size_t kTargetHandlerObserverOff   = 0x08;
+inline constexpr std::size_t kTargetHandlerAccessModeOff = 0x28;
+inline constexpr std::size_t kTargetHandlerFilterOff     = 0xC0;
+
+using FromOrCreateFn             = void(void*, void*, void*);  // (&gin::Handle sret 16B, isolate, wc)
+using GetOrCreateForFn           = void(void*, void*);         // (&scoped_refptr out, content::WebContents*)
+using CreateForBrowserFn         = void*(void*, void*, void*); // (&scoped_refptr out, tethering, &socket_cb)
+using GetForIdFn                 = void*(void*, const void*);  // (&scoped_refptr out, &id_str)
+using InnerAttachClientFn        = char(void*, void**);        // (agent_host, &unique_ptr<DevToolsSession>)
+using TargetGetTargetsFn         = void*(void*, void*, void**, void**);
+using TargetSetDiscoverFn        = void*(void*, void*, char, void**);
+using TargetFilterCreateFn       = void*(void**, void**);
+using TargetFilterMatchFn        = char(void*, void*);
 using LoadUrlWithParamsFn        = void(void*, void*, void*); // (navctrl, &out WeakPtr sret, &LoadURLParams)
 using IsolateGetCurrentContextFn = void(void*, void*);        // (isolate, &out Local<Context> sret)
 using GetMainContextFn           = void(void*, void*);        // (&out Local<Context> sret, Environment*)
