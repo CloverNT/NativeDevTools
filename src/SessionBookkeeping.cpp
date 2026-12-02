@@ -318,44 +318,6 @@ void NativeDevTools::eraseMap16(char* base, void* key) {
     }
 }
 
-std::vector<void*> NativeDevTools::unlinkInjectedOn(char* ah) {
-    std::vector<void*> out;
-    if (!ah)
-        return out;
-    for (auto& slot: mInjected) {
-        if (slot.ah != ah || !slot.session)
-            continue;
-        if (slot.isChild) {
-            slot = {};
-            continue;
-        }
-        void* session = slot.session;
-        char* sb      = *reinterpret_cast<char**>(ah + kSessionsVecOff);
-        char* se      = *reinterpret_cast<char**>(ah + kSessionsVecOff + 8);
-        bool  present = false;
-        if (sb && se && se >= sb && (se - sb) < 0x4000) {
-            for (char* p = sb; p + 8 <= se; p += 8)
-                if (*reinterpret_cast<void**>(p) == session) {
-                    present = true;
-                    break;
-                }
-        }
-        if (!present) {
-            slot = {};
-            continue;
-        }
-        void* client = rd(static_cast<char*>(session) + kSessionClientOff);
-        if (client)
-            notifyExternalClientHostClosed(client);
-        eraseVec8(ah + kSessionsVecOff, session);
-        if (client)
-            eraseMap16(ah + kByClientMapOff, client);
-        out.push_back(session);
-        slot = {};
-    }
-    return out;
-}
-
 void NativeDevTools::destroySession(void* session) {
     if (!session)
         return;
@@ -372,6 +334,30 @@ bool NativeDevTools::isInjectedSession(void* session) const {
     return false;
 }
 
+void NativeDevTools::detachSessionCleanup(void* agentHost, void* session, void* client) {
+    if (!agentHost || !session)
+        return;
+    char* ah = static_cast<char*>(agentHost);
+    for (auto& slot: mInjected)
+        if (slot.session == session)
+            slot = {};
+
+    if (mDetachInternal) {
+        mDetachInternal(agentHost, session);
+        eraseVec8(ah + kSessionsVecOff, session);
+        if (client)
+            eraseMap16(ah + kByClientMapOff, client);
+        logInfo("[detach] native DetachInternal completed: session={} ah={} client={}", session, agentHost, client);
+        return;
+    }
+
+    eraseVec8(ah + kSessionsVecOff, session);
+    if (client)
+        eraseMap16(ah + kByClientMapOff, client);
+    destroySession(session);
+    logInfo("[detach] fallback DetachClient cleanup: session={} ah={} client={}", session, agentHost, client);
+}
+
 void NativeDevTools::detachClientCleanup(void* agentHost, void* client) {
     if (!agentHost || !client)
         return;
@@ -379,20 +365,39 @@ void NativeDevTools::detachClientCleanup(void* agentHost, void* client) {
     void* session = sessionByClient(ah, client);
     if (!session)
         return;
-    for (auto& slot: mInjected)
-        if (slot.session == session)
-            slot = {};
+    detachSessionCleanup(agentHost, session, client);
+}
 
-    if (mDetachInternal) {
-        mDetachInternal(agentHost, session);
-        logInfo("[detach] native DetachInternal completed: session={} ah={} client={}", session, agentHost, client);
+void NativeDevTools::forceDetachAllSessions(void* agentHost) {
+    if (!agentHost)
         return;
+    char* ah = static_cast<char*>(agentHost);
+    while (true) {
+        char* sb = *reinterpret_cast<char**>(ah + kSessionsVecOff);
+        char* se = *reinterpret_cast<char**>(ah + kSessionsVecOff + sizeof(void*));
+        if (!sb || !se || sb + sizeof(void*) > se || (se - sb) >= 0x4000)
+            break;
+        void* session = *reinterpret_cast<void**>(sb);
+        if (!session) {
+            eraseVec8(ah + kSessionsVecOff, nullptr);
+            continue;
+        }
+        void* client = rd(static_cast<char*>(session) + kSessionClientOff);
+        detachSessionCleanup(agentHost, session, client);
+        if (client) {
+            void** vtbl = *reinterpret_cast<void***>(client);
+            if (vtbl) {
+                auto* closedFn =
+                        reinterpret_cast<ClientAgentHostClosedFn*>(vtbl[kClientAgentHostClosedVtOff / sizeof(void*)]);
+                if (closedFn)
+                    closedFn(client, agentHost);
+            }
+        }
     }
-
-    eraseVec8(ah + kSessionsVecOff, session);
-    eraseMap16(ah + kByClientMapOff, client);
-    destroySession(session);
-    logInfo("[detach] fallback DetachClient cleanup: session={} ah={} client={}", session, agentHost, client);
+    for (auto& slot: mInjected) {
+        if (slot.ah == ah)
+            slot = {};
+    }
 }
 
 void* NativeDevTools::createBrowserAgentHost() {
@@ -564,7 +569,8 @@ bool NativeDevTools::resolveDiscoverySymbols() {
     const bool saved  = mResolveFailed;
     mCreateForBrowser = scanRelFn<CreateForBrowserFn>(kCreateForBrowserCall, "DevToolsAgentHost::CreateForBrowser");
     mGetForId         = scanFn<GetForIdFn>(kGetForId, "DevToolsAgentHost::GetForId");
-    mDetachInternal   = scanFn<DetachInternalFn>(kDetachInternal, "DevToolsAgentHostImpl::DetachInternal");
+    if (!mDetachInternal)
+        mDetachInternal = scanFn<DetachInternalFn>(kDetachInternal, "DevToolsAgentHostImpl::DetachInternal");
     mAddAllAgentHosts = scanRelFn<AddAllAgentHostsFn>(kAddAllAgentHostsCall, "RFDAH::AddAllAgentHosts");
     mGetOrCreateWcFor = scanFn<WcGetOrCreateForFn>(kGetOrCreateWcFor, "WCDAH::GetOrCreateFor");
     mAddObserver      = scanFn<AddObserverFn>(kAddObserver, "DevToolsAgentHost::AddObserver");

@@ -103,22 +103,23 @@ private:
     void                 closeDock(int pageId);
     void                 clearHostChannelRfh(void* deadRfh);
 
-    bool               attachSessionCommon(void* agentHost, void* session, bool isChildSession);
-    void               setSessionHandlersRenderer(void* session, int processId, void* frameHost);
-    std::uint64_t      restoreAttach(void* agentHost, void* client);
-    bool               restoreInnerAttach(void* agentHost, void* session);
-    void               restoreAppHandlers(void* agentHost, void* session);
-    void*              ensureDefaultTargetFilter();
-    void*              sessionByClient(char* ah, void* client);
-    void               brpAssign(void** dst, void* ptr);
-    void               pushSession(char* ah, void* session);
-    void               emplaceByClient(char* ah, void* client, void* session);
-    void               eraseVec8(char* base, void* val);
-    void               eraseMap16(char* base, void* key);
-    std::vector<void*> unlinkInjectedOn(char* ah);
-    void               destroySession(void* session);
-    bool               isInjectedSession(void* session) const;
-    void               detachClientCleanup(void* agentHost, void* client);
+    bool          attachSessionCommon(void* agentHost, void* session, bool isChildSession);
+    void          setSessionHandlersRenderer(void* session, int processId, void* frameHost);
+    std::uint64_t restoreAttach(void* agentHost, void* client);
+    bool          restoreInnerAttach(void* agentHost, void* session);
+    void          restoreAppHandlers(void* agentHost, void* session);
+    void*         ensureDefaultTargetFilter();
+    void*         sessionByClient(char* ah, void* client);
+    void          brpAssign(void** dst, void* ptr);
+    void          pushSession(char* ah, void* session);
+    void          emplaceByClient(char* ah, void* client, void* session);
+    void          eraseVec8(char* base, void* val);
+    void          eraseMap16(char* base, void* key);
+    void          destroySession(void* session);
+    bool          isInjectedSession(void* session) const;
+    void          detachSessionCleanup(void* agentHost, void* session, void* client);
+    void          detachClientCleanup(void* agentHost, void* client);
+    void          forceDetachAllSessions(void* agentHost);
 
     void onAttachToAgent(void* session, void* agent, char forceIo);
     void buildRendererChannel(char* session, void* agent, char forceIo);
@@ -126,7 +127,6 @@ private:
     void setupCdpClient(int pageId, void* pageIswc, void* frontendRfh);
     void teardownCdpClient(void* pageIswc);
     bool hasCdpClientForPage(int pageId) const;
-    void notifyExternalClientHostClosed(void* client);
 
     void* createDevToolsWc(void* pageWc, void* pageIswc, const std::string& url);
     void  createAndDockDevTools(int pageId);

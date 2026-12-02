@@ -148,15 +148,16 @@ using GetCurrentEnvFn     = void*(void*);       // node::GetCurrentEnvironment(L
 using GetEventLoopFn      = void*(void*);       // node::GetCurrentEventLoop(v8::Isolate*) -> uv_loop_t*
 using DeleteExtensionsFn  = void(void*, void*); // v8::HandleScope::DeleteExtensions(scope, isolate)
 
-using DetachInternalFn      = void(void*, void*);      // DevToolsAgentHostImpl::DetachInternal(host, session)
-using HandlerSetRendererFn  = void(void*, int, void*); // DevToolsDomainHandler::SetRenderer(this, process_id, rfh)
-using AddAllAgentHostsFn    = void(void*);             // RFDAH::AddAllAgentHosts(&DevToolsAgentHost::List)
-using WcGetOrCreateForFn    = void*(void*);            // WCDAH::GetOrCreateFor(content::WebContents*)
-using AddObserverFn         = void(void*);             // DevToolsAgentHost::AddObserver(observer)
-using RemoveObserverFn      = void(void*);             // DevToolsAgentHost::RemoveObserver(observer)
-using TargetSessionDetachFn = void(void*, char);       // TargetHandler::Session::Detach(session, host_closed)
-using TargetSessionDtorFn   = void(void*);             // TargetHandler::Session::~Session(session)
-using CreateTargetInfoFn    = void*(void*, void*);     // CreateTargetInfo(&out_uptr, agent_host)
+using DetachInternalFn        = void(void*, void*);      // DevToolsAgentHostImpl::DetachInternal(host, session)
+using ClientAgentHostClosedFn = void(void*, void*);      // DevToolsAgentHostClient::AgentHostClosed(client, host)
+using HandlerSetRendererFn    = void(void*, int, void*); // DevToolsDomainHandler::SetRenderer(this, process_id, rfh)
+using AddAllAgentHostsFn      = void(void*);             // RFDAH::AddAllAgentHosts(&DevToolsAgentHost::List)
+using WcGetOrCreateForFn      = void*(void*);            // WCDAH::GetOrCreateFor(content::WebContents*)
+using AddObserverFn           = void(void*);             // DevToolsAgentHost::AddObserver(observer)
+using RemoveObserverFn        = void(void*);             // DevToolsAgentHost::RemoveObserver(observer)
+using TargetSessionDetachFn   = void(void*, char);       // TargetHandler::Session::Detach(session, host_closed)
+using TargetSessionDtorFn     = void(void*);             // TargetHandler::Session::~Session(session)
+using CreateTargetInfoFn      = void*(void*, void*);     // CreateTargetInfo(&out_uptr, agent_host)
 
 inline constexpr std::size_t kAhIsAttachedVtOff     = 0x18;
 inline constexpr std::size_t kAhGetIdVtOff          = 0x30;
@@ -188,6 +189,7 @@ inline constexpr std::size_t kSessionThrottleOff   = 0x168; // DevToolsSession::
 inline constexpr std::size_t kIoProxyOff           = kIoBaseOff + 0x28;
 
 #if NDT_ABI_ITANIUM
+inline constexpr std::size_t kClientAgentHostClosedVtOff = 0x18;
 inline constexpr std::size_t kHandlerSetRendererVtOff    = 0x10;
 inline constexpr std::size_t kAhObserverVtableSlots      = 9;
 inline constexpr std::size_t kTargetHandlerObserverOff   = 0x30;
@@ -210,6 +212,7 @@ using LoadUrlWithParamsFn        = TwoWords(void*, void*); // (navctrl, &LoadURL
 using IsolateGetCurrentContextFn = void*(void*);           // (isolate) -> Local<Context> in RAX
 using GetMainContextFn           = void*(void*);           // (Environment*) -> Local<Context> in RAX
 #else
+inline constexpr std::size_t kClientAgentHostClosedVtOff = 0x10;
 inline constexpr std::size_t kHandlerSetRendererVtOff    = 0x08;
 inline constexpr std::size_t kAhObserverVtableSlots      = 8;
 inline constexpr std::size_t kTargetHandlerObserverOff   = 0x08;

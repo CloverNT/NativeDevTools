@@ -145,30 +145,29 @@ void NativeDevTools::sCdpAgentHostClosed(void* client, void* /*agentHost*/) {
     auto* c = reinterpret_cast<CdpClient*>(client);
     if (!c || !c->self)
         return;
-    c->self->logInfo("[cdp] AgentHostClosed (page={} client={})", c->pageId, client);
-    if (c->onClosed) {
-        auto* fn    = c->onClosed;
-        void* user  = c->user;
-        c->onClosed = nullptr;
-        fn(user);
-    }
-}
-
-void NativeDevTools::notifyExternalClientHostClosed(void* client) {
-    if (!client)
-        return;
-    for (void* p: mCdpClients) {
-        if (p == client) {
-            auto* c = static_cast<CdpClient*>(p);
-            if (c->onMessage && c->onClosed) {
-                auto* fn    = c->onClosed;
-                void* user  = c->user;
-                c->onClosed = nullptr;
-                fn(user);
-            }
-            return;
+    NativeDevTools* self = c->self;
+    self->logInfo("[cdp] AgentHostClosed (page={} client={})", c->pageId, client);
+    if (c->onMessage) {
+        if (c->onClosed) {
+            auto* fn    = c->onClosed;
+            void* user  = c->user;
+            c->onClosed = nullptr;
+            fn(user);
         }
+        return;
     }
+
+    auto it = std::find(self->mCdpClients.begin(), self->mCdpClients.end(), client);
+    if (it != self->mCdpClients.end())
+        self->mCdpClients.erase(it);
+    void* const deadRfh = c->frontendRfh;
+    void* const host    = c->agentHost;
+    c->agentHost        = nullptr;
+    delete c;
+    if (host)
+        self->releaseAgentHost(host);
+    if (deadRfh)
+        self->clearHostChannelRfh(deadRfh);
 }
 
 void NativeDevTools::setupCdpClient(int pageId, void* pageIswc, void* frontendRfh) {

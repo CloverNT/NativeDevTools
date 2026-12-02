@@ -225,7 +225,8 @@ bool NativeDevTools::load() {
     {
         const bool saved   = mResolveFailed;
         mAttachSessionFull = scanFn<sym::AttachSessionFn>(sym::kAttachSessionFull, "full AttachSession builder");
-        mResolveFailed     = saved;
+        mDetachInternal = scanFn<sym::DetachInternalFn>(sym::kDetachInternal, "DevToolsAgentHostImpl::DetachInternal");
+        mResolveFailed  = saved;
     }
     mAppHandlers = resolveAppHandlers();
 
@@ -289,8 +290,13 @@ void NativeDevTools::installDrainHook() {
     auto       hook  = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
             entry,
             [this](auto& original, void* ah, void* out) -> void* {
-                for (void* s: unlinkInjectedOn(static_cast<char*>(ah)))
-                    destroySession(s);
+                if (ah) {
+                    addRefAgentHost(ah);
+                    forceDetachAllSessions(ah);
+                    void* ret = original(ah, out);
+                    releaseAgentHost(ah);
+                    return ret;
+                }
                 return original(ah, out);
             },
             Memory::Hook::Options{.owner = owner});
@@ -308,8 +314,13 @@ void NativeDevTools::installDrainHook() {
     auto vhook = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
             virt,
             [this](auto& original, void* ah, void* out) -> void* {
-                for (void* s: unlinkInjectedOn(static_cast<char*>(ah)))
-                    destroySession(s);
+                if (ah) {
+                    addRefAgentHost(ah);
+                    forceDetachAllSessions(ah);
+                    void* ret = original(ah, out);
+                    releaseAgentHost(ah);
+                    return ret;
+                }
                 return original(ah, out);
             },
             Memory::Hook::Options{.owner = owner});
