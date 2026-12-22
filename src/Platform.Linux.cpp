@@ -14,7 +14,7 @@ bool guardedDestroy(void (*dtor)(void*, int), void* session) {
     if (!dtor || !session)
         return false;
     try {
-        CloverNT::guardVeh([&] { dtor(session, 1); }); // fault -> StructuredException
+        CloverNT::GuardHardwareFault([&] { dtor(session, 1); });
         return true;
     } catch (...) {
         return false;

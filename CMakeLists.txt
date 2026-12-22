@@ -1,11 +1,18 @@
 cmake_minimum_required(VERSION 4.0)
 
+set(CLOVER_RUNTIME_MODE "desktop" CACHE STRING "Target CloverCore runtime mode (desktop or headless)")
+set_property(CACHE CLOVER_RUNTIME_MODE PROPERTY STRINGS desktop headless)
+
+if (NOT DEFINED CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif ()
+
 set(CLOVER_MANIFEST_IN "${CMAKE_CURRENT_SOURCE_DIR}/clover.json.in")
 file(READ "${CLOVER_MANIFEST_IN}" CLOVER_MANIFEST)
 string(JSON PLUGIN_NAME GET "${CLOVER_MANIFEST}" name)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CLOVER_MANIFEST_IN}")
 
-project(${PLUGIN_NAME} LANGUAGES CXX)
+project(${PLUGIN_NAME} LANGUAGES C CXX)
 
 if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     message(FATAL_ERROR "${PROJECT_NAME} must be built with Clang (clang-cl) to match the CloverCore / libc++ (__Cr) ABI.")
@@ -14,10 +21,12 @@ endif ()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 include(FetchContent)
 set(CLOVERNT_GENERATE_DTS OFF CACHE BOOL "" FORCE) # no .d.ts generator in a native-only plugin build
+set(CLOVERNT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(CloverCore
         GIT_REPOSITORY https://github.com/CloverNT/CloverCore.git
         GIT_TAG main
@@ -39,25 +48,28 @@ add_library(${PROJECT_NAME} SHARED
         $<$<PLATFORM_ID:Linux>:src/Platform.Linux.cpp>)
 set_target_properties(${PROJECT_NAME} PROPERTIES
         PREFIX "" # no lib prefix: entry = <name>.dll / <name>.so
+        C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN ON)
+        VISIBILITY_INLINES_HIDDEN ON
+        BUILD_WITH_INSTALL_RPATH ON)
 
 target_include_directories(${PROJECT_NAME} PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${clovercore_SOURCE_DIR}/include")
-target_link_libraries(${PROJECT_NAME} PRIVATE CloverCore nlohmann_json::nlohmann_json)
-target_compile_definitions(${PROJECT_NAME} PRIVATE
-        "$<$<PLATFORM_ID:Windows>:_CRT_SECURE_NO_WARNINGS;WIN32_LEAN_AND_MEAN;NOMINMAX>"
-        $<$<CONFIG:Debug>:CloverNT_DEBUG>)
-if (NOT WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE dl)
-    # Keep the statically linked libc++ private (same as CloverCore): only clovernt_plugin_load is exported.
-    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,libc++.a:libc++abi.a")
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+if (WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE CloverCore CloverNT::Runtime nlohmann_json::nlohmann_json)
+else ()
+    target_include_directories(${PROJECT_NAME} PRIVATE
+            $<TARGET_PROPERTY:CloverCore,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+            CloverNT::CompileOptions
+            CloverNT::Runtime
+            nlohmann_json::nlohmann_json
+            dl)
+    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,ALL")
 endif ()
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+        "$<$<PLATFORM_ID:Windows>:_CRT_SECURE_NO_WARNINGS>")
 
-set(LIBCXX_GITHUB_REPO "CloverNT/libcxx-build")
-set(LIBCXX_ABI_NAMESPACE "__Cr")
-include("${clovercore_SOURCE_DIR}/cmake/Libc++.cmake")
 target_use_libcxx(${PROJECT_NAME})
 
 set(PLUGIN_DIST "${CMAKE_BINARY_DIR}/dist/${PROJECT_NAME}")

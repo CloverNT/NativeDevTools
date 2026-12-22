@@ -5,5 +5,6 @@
   "author": "CloverNT",
   "description": "Restores QQ's native Chromium DevTools in the browser process.",
   "platform": "@PLUGIN_PLATFORM@",
+  "environments": ["desktop"],
   "entry": "@PLUGIN_ENTRY@"
 }

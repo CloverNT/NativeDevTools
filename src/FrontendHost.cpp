@@ -5,8 +5,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <CloverNT/API/Plugin/PluginManager.hpp>
-
 namespace ndt {
 
 using namespace sym;
@@ -309,8 +307,7 @@ void NativeDevTools::installFrontendImplDispatchHook() {
     const Memory::Address entry = scanText(kFhImplDispatch, "DevToolsFrontendHostImpl::DispatchEmbedderMessage");
     if (!entry)
         return;
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<FhImplDispatchFn>(
+    auto hook = Memory::Hook::Inline::Create<FhImplDispatchFn>(
             entry,
             [this](auto& original, void* impl, void* dict) -> void {
                 if (isHostChannel(impl)) {
@@ -318,8 +315,7 @@ void NativeDevTools::installFrontendImplDispatchHook() {
                     return;
                 }
                 original(impl, dict);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("[frontend] hook DispatchEmbedderMessage failed: {}", hook.error().message);
         return;
@@ -588,7 +584,7 @@ void NativeDevTools::installReadyToCommitHook() {
     mLoadUrlParams     = scanFn<LoadUrlParamsFn>(kLoadUrlParams, "LoadURLParams ctor");
     mLoadUrlWithParams = scanFn<LoadUrlWithParamsFn>(kLoadUrlWithParams, "LoadURLWithParams");
     mFromOrCreate      = scanFn<FromOrCreateFn>(kFromOrCreate, "FromOrCreate");
-    if (const auto mod = Memory::findModule(kModule))
+    if (const auto mod = Memory::FindModule(kModule))
         if (const auto a = mod->findExport(kV8IsolateGetCurrentExport))
             mIsolateGetCurrent = reinterpret_cast<IsolateGetCurrentFn*>(*a);
     mNativeWcPrims = mGetBrowserContext && mCreateParams && mWcCreate && mGurlCtor && mLoadUrlParams &&
@@ -604,11 +600,10 @@ void NativeDevTools::installReadyToCommitHook() {
         logWarn("[frontend] GetRenderFrameHost not found — frontend-host rebuild disabled");
         return;
     }
-    const auto            owner = Plugin::PluginManager::getPlugin(name());
     const Memory::Address entry = scanText(kReadyToCommit, "ReadyToCommitNavigation");
     if (!entry)
         return;
-    auto hook = Memory::Hook::Inline::create<ReadyToCommitFn>(
+    auto hook = Memory::Hook::Inline::Create<ReadyToCommitFn>(
             entry,
             [this](auto& original, void* navReq, char sameDoc) -> void {
                 original(navReq, sameDoc);
@@ -620,8 +615,7 @@ void NativeDevTools::installReadyToCommitHook() {
                 const std::string url = committingUrl(navReq);
                 if (url.find("clovernt_target=") != std::string::npos)
                     onFrontendFrameCommitted(rfh, url);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("[frontend] hook ReadyToCommitNavigation failed: {}", hook.error().message);
         return;
@@ -632,7 +626,7 @@ void NativeDevTools::installReadyToCommitHook() {
 }
 
 void NativeDevTools::resolveContextEntry() {
-    const auto mod = Memory::findModule(kModule);
+    const auto mod = Memory::FindModule(kModule);
     if (!mod)
         return;
     auto ex = [&](const char* s) -> void* {
@@ -681,8 +675,7 @@ void NativeDevTools::resolveContextEntry() {
     if (mNodeEnv.load(std::memory_order_relaxed))
         return;
 
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<ContextEnterFn>(
+    auto hook = Memory::Hook::Inline::Create<ContextEnterFn>(
             reinterpret_cast<Memory::Address>(mContextEnter),
             [this](auto& original, void* ctx) {
                 original(ctx);
@@ -692,8 +685,7 @@ void NativeDevTools::resolveContextEntry() {
                         if (mIsolateGetCurrent)
                             tryStartRemoteDebuggingOnLoop(mIsolateGetCurrent());
                     }
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("[context] hook v8::Context::Enter failed: {}", hook.error().message);
         return;
@@ -704,7 +696,7 @@ void NativeDevTools::resolveContextEntry() {
 
 bool NativeDevTools::resolveHandleScopeLayout() {
 #if NDT_ABI_ITANIUM
-    const auto mod = Memory::findModule(kModule);
+    const auto mod = Memory::FindModule(kModule);
     if (!mod)
         return false;
     const auto ctor = mod->findExport(kV8EscapableHandleScopeCtorExport);
@@ -818,8 +810,7 @@ void NativeDevTools::installF12Hook() {
     const Memory::Address entry = scanText(kPreHandleKeyboard, "PreHandleKeyboardEvent");
     if (!entry)
         return;
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<PreHandleKeyboardFn>(
+    auto hook = Memory::Hook::Inline::Create<PreHandleKeyboardFn>(
             entry,
             [this](auto& original, void* apiWc, void* contentWc, void* event) -> std::uint64_t {
                 const std::uint64_t r = original(apiWc, contentWc, event);
@@ -859,8 +850,7 @@ void NativeDevTools::installF12Hook() {
                 else
                     createAndDockDevTools(pageId);
                 return 2; // intercept F12
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("[f12] hook PreHandleKeyboardEvent failed: {}", hook.error().message);
         return;

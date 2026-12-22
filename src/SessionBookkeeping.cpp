@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cstring>
 
-#include <CloverNT/API/Plugin/PluginManager.hpp>
-
 namespace ndt {
 
 using namespace sym;
@@ -591,12 +589,10 @@ bool NativeDevTools::resolveDiscoverySymbols() {
 }
 
 void NativeDevTools::installChildSessionHooks() {
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-
 #if NDT_ABI_ITANIUM
     if (mChildSessionCtor && mChildSessionMapIdx) {
         if (const Memory::Address entry = scanText(kCreateChildSession, "CreateAndAttachChildSession")) {
-            auto hook = Memory::Hook::Inline::create<CreateChildSessionFn>(
+            auto hook = Memory::Hook::Inline::Create<CreateChildSessionFn>(
                     entry,
                     [this](auto& /*original*/,
                            void*         parent,
@@ -619,8 +615,7 @@ void NativeDevTools::installChildSessionHooks() {
                             brpAssign(slot, session);
                         }
                         return session;
-                    },
-                    Memory::Hook::Options{.owner = owner});
+                    });
             if (hook) {
                 mChildSessionHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
                 logInfo("hooked CreateAndAttachChildSession @ {:#x}", entry);
@@ -631,7 +626,7 @@ void NativeDevTools::installChildSessionHooks() {
     }
 #else
     if (const Memory::Address entry = scanRel(kInnerAttachClientCall, "InnerAttachClient")) {
-        auto hook = Memory::Hook::Inline::create<InnerAttachClientFn>(
+        auto hook = Memory::Hook::Inline::Create<InnerAttachClientFn>(
                 entry,
                 [this](auto& /*original*/, void* agentHost, void** sessionUptr) -> char {
                     void* session = sessionUptr ? *sessionUptr : nullptr;
@@ -643,8 +638,7 @@ void NativeDevTools::installChildSessionHooks() {
                         return 0;
                     }
                     return 1;
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mInnerAttachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked InnerAttachClient @ {:#x}", entry);
@@ -655,7 +649,7 @@ void NativeDevTools::installChildSessionHooks() {
 #endif
 
     if (const Memory::Address detEntry = scanText(kTargetSessionDetach, "TargetHandler::Session::Detach")) {
-        auto hook = Memory::Hook::Inline::create<TargetSessionDetachFn>(
+        auto hook = Memory::Hook::Inline::Create<TargetSessionDetachFn>(
                 detEntry,
                 [this](auto& original, void* targetSess, char hostClosed) -> void {
                     void* host = (!hostClosed && targetSess)
@@ -667,8 +661,7 @@ void NativeDevTools::installChildSessionHooks() {
                         releaseAgentHost(host);
                     }
                     original(targetSess, hostClosed);
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mTargetSessDetachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked TargetHandler::Session::Detach @ {:#x}", detEntry);
@@ -678,7 +671,7 @@ void NativeDevTools::installChildSessionHooks() {
     }
 
     if (const Memory::Address dtorEntry = scanText(kTargetSessionDtor, "TargetHandler::Session::~Session")) {
-        auto hook = Memory::Hook::Inline::create<TargetSessionDtorFn>(
+        auto hook = Memory::Hook::Inline::Create<TargetSessionDtorFn>(
                 dtorEntry,
                 [this](auto& original, void* targetSess) -> void {
                     void* host = targetSess ? rd(static_cast<char*>(targetSess) + kTargetSessionHostOff) : nullptr;
@@ -688,8 +681,7 @@ void NativeDevTools::installChildSessionHooks() {
                         releaseAgentHost(host);
                     }
                     original(targetSess);
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mTargetSessDtorHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked TargetHandler::Session::~Session @ {:#x}", dtorEntry);
@@ -700,11 +692,9 @@ void NativeDevTools::installChildSessionHooks() {
 }
 
 void NativeDevTools::installDiscoveryHooks() {
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-
     if (mAddAllAgentHosts && mGetOrCreateWcFor && mNew && mDelete) {
         const auto entry = reinterpret_cast<Memory::Address>(mAddAllAgentHosts);
-        auto       hook  = Memory::Hook::Inline::create<AddAllAgentHostsFn>(
+        auto       hook  = Memory::Hook::Inline::Create<AddAllAgentHostsFn>(
                 entry,
                 [this](auto& original, void* listPtr) -> void {
                     original(listPtr);
@@ -750,8 +740,7 @@ void NativeDevTools::installDiscoveryHooks() {
                         *end++ = tabHost;
                     }
                     vec[1] = end;
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mAddAllHostsHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked RFDAH::AddAllAgentHosts (+WCDAH tab hosts) @ {:#x}", entry);
@@ -762,14 +751,13 @@ void NativeDevTools::installDiscoveryHooks() {
 
     if (mAddObserver) {
         const auto entry = reinterpret_cast<Memory::Address>(mAddObserver);
-        auto       hook  = Memory::Hook::Inline::create<AddObserverFn>(
+        auto       hook  = Memory::Hook::Inline::Create<AddObserverFn>(
                 entry,
                 [this](auto& original, void* observer) -> void {
                     if (!gInInternalEnum)
                         materializeAllAgentHosts();
                     original(observer);
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mAddObserverHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked DevToolsAgentHost::AddObserver @ {:#x}", entry);
@@ -780,7 +768,7 @@ void NativeDevTools::installDiscoveryHooks() {
 
     if (mCreateTargetInfo) {
         if (const Memory::Address entry = scanText(kTargetGetTargets, "TargetHandler::GetTargets")) {
-            auto hook = Memory::Hook::Inline::create<TargetGetTargetsFn>(
+            auto hook = Memory::Hook::Inline::Create<TargetGetTargetsFn>(
                     entry,
                     [this](auto& original, void* a1, void* a2, void** inFilterUptr, void** outInfosUptr) -> void* {
 #if NDT_ABI_ITANIUM
@@ -835,8 +823,7 @@ void NativeDevTools::installDiscoveryHooks() {
                             }
                         }
                         return ret;
-                    },
-                    Memory::Hook::Options{.owner = owner});
+                    });
             if (hook) {
                 mGetTargetsHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
                 logInfo("hooked TargetHandler::GetTargets @ {:#x}", entry);
@@ -847,7 +834,7 @@ void NativeDevTools::installDiscoveryHooks() {
     }
 
     if (const Memory::Address entry = scanText(kTargetSetDiscover, "TargetHandler::SetDiscoverTargets")) {
-        auto hook = Memory::Hook::Inline::create<TargetSetDiscoverFn>(
+        auto hook = Memory::Hook::Inline::Create<TargetSetDiscoverFn>(
                 entry,
                 [this](auto& original, void* a1, void* a2, char discover, void** inFilterUptr) -> void* {
 #if NDT_ABI_ITANIUM
@@ -875,8 +862,7 @@ void NativeDevTools::installDiscoveryHooks() {
                         }
                     }
                     return ret;
-                },
-                Memory::Hook::Options{.owner = owner});
+                });
         if (hook) {
             mSetDiscoverHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
             logInfo("hooked TargetHandler::SetDiscoverTargets @ {:#x}", entry);

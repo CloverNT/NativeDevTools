@@ -7,7 +7,6 @@
 #include <system_error>
 #include <vector>
 
-#include <CloverNT/API/Plugin/PluginManager.hpp>
 #include <CloverNT/API/Plugin/RegisterHelper.hpp>
 
 namespace ndt {
@@ -68,7 +67,7 @@ namespace {
 } // namespace
 
 Memory::Address NativeDevTools::scanText(const Memory::SignatureView sig, const std::string_view what) {
-    const auto r = Memory::findFirstInSection(sym::kModule, sym::kTextSection, sig);
+    const auto r = Memory::FindFirstInSection(sym::kModule, sym::kTextSection, sig);
     if (!r) {
         logError("signature not found: {}", what);
         mResolveFailed = true;
@@ -78,7 +77,7 @@ Memory::Address NativeDevTools::scanText(const Memory::SignatureView sig, const 
 }
 
 Memory::Address NativeDevTools::scanRel(const sym::RelRef& ref, const std::string_view what) {
-    const auto r = Memory::findFirstInSection(sym::kModule, sym::kTextSection, ref.sig);
+    const auto r = Memory::FindFirstInSection(sym::kModule, sym::kTextSection, ref.sig);
     if (!r) {
         logError("anchor not found: {}", what);
         mResolveFailed = true;
@@ -94,7 +93,7 @@ Memory::Address NativeDevTools::scanRel(const sym::RelRef& ref, const std::strin
 }
 
 std::ptrdiff_t NativeDevTools::scanImm(const sym::ImmRef& ref, const std::string_view what) {
-    const auto r = Memory::findFirstInSection(sym::kModule, sym::kTextSection, ref.sig);
+    const auto r = Memory::FindFirstInSection(sym::kModule, sym::kTextSection, ref.sig);
     if (!r) {
         logError("offset anchor not found: {}", what);
         return 0;
@@ -112,7 +111,7 @@ std::ptrdiff_t NativeDevTools::scanImm(const sym::ImmRef& ref, const std::string
 }
 
 Memory::Address NativeDevTools::scanPatchSite(const sym::BytePatch& patch, const std::string_view what) {
-    const auto r = Memory::findFirstInSection(sym::kModule, sym::kTextSection, patch.sig);
+    const auto r = Memory::FindFirstInSection(sym::kModule, sym::kTextSection, patch.sig);
     if (!r) {
         logError("patch site not found: {}", what);
         return 0;
@@ -131,13 +130,13 @@ Memory::Address NativeDevTools::scanAsciiz(const std::string_view text, const st
         pattern.push_back(' ');
     }
     pattern += "00";
-    const auto sig = Memory::parseSignature(pattern);
+    const auto sig = Memory::ParseSignature(pattern);
     if (!sig) {
         logError("bad asciiz pattern: {}", what);
         mResolveFailed = true;
         return 0;
     }
-    const auto r = Memory::findFirstInSection(sym::kModule, sym::kRdataSection, *sig);
+    const auto r = Memory::FindFirstInSection(sym::kModule, sym::kRdataSection, *sig);
     if (!r) {
         logError("string not found: {}", what);
         mResolveFailed = true;
@@ -194,7 +193,7 @@ bool NativeDevTools::resolveAppHandlers() {
 bool NativeDevTools::load() {
     logInfo("load from {}", directory().string());
 
-    const auto mod = Memory::findModule(sym::kModule);
+    const auto mod = Memory::FindModule(sym::kModule);
     if (!mod) {
         logInfo("{} not present — safe exit (not the browser process)", moduleLabel());
         return true;
@@ -265,13 +264,11 @@ void NativeDevTools::installAttachClientHook() {
     const Memory::Address entry = scanText(sym::kAttachClient, "AttachClient");
     if (!entry)
         return;
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::AttachClientFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::AttachClientFn>(
             entry,
             [this](auto& /*original*/, void* agentHost, void* client) -> std::uint64_t {
                 return restoreAttach(agentHost, client); // rebuild the gutted session bookkeeping
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook AttachClient failed: {}", hook.error().message);
         return;
@@ -286,8 +283,7 @@ void NativeDevTools::installDrainHook() {
         logWarn("ForceDetachAllSessions not found — drain fix disabled");
         return;
     }
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::ForceDetachAllFn>(
             entry,
             [this](auto& original, void* ah, void* out) -> void* {
                 if (ah) {
@@ -298,8 +294,7 @@ void NativeDevTools::installDrainHook() {
                     return ret;
                 }
                 return original(ah, out);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook ForceDetachAllSessions failed: {}", hook.error().message);
         return;
@@ -311,7 +306,7 @@ void NativeDevTools::installDrainHook() {
     const Memory::Address virt = scanText(sym::kForceDetachAllSessions, "ForceDetachAllSessions (virtual)");
     if (!virt)
         return;
-    auto vhook = Memory::Hook::Inline::create<sym::ForceDetachAllFn>(
+    auto vhook = Memory::Hook::Inline::Create<sym::ForceDetachAllFn>(
             virt,
             [this](auto& original, void* ah, void* out) -> void* {
                 if (ah) {
@@ -322,8 +317,7 @@ void NativeDevTools::installDrainHook() {
                     return ret;
                 }
                 return original(ah, out);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!vhook) {
         logError("hook ForceDetachAllSessions (virtual) failed: {}", vhook.error().message);
         return;
@@ -338,15 +332,13 @@ void NativeDevTools::installAttachToAgentHook() {
     const Memory::Address entry = scanRel(sym::kAttachToAgentCall, "AttachToAgent");
     if (!entry)
         return;
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::AttachToAgentFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::AttachToAgentFn>(
             entry,
             [this](auto& original, void* session, void* agent, char forceIo) -> void {
                 if (isInjectedSession(session))
                     onAttachToAgent(session, agent, forceIo);
                 original(session, agent, forceIo);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook AttachToAgent failed: {}", hook.error().message);
         return;
@@ -361,8 +353,7 @@ void NativeDevTools::installSetRendererInternalHook() {
     const Memory::Address entry = scanText(sym::kSetRendererInternal, "DevToolsRendererChannel::SetRendererInternal");
     if (!entry)
         return;
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::SetRendererInternalFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::SetRendererInternalFn>(
             entry,
             [this](auto& original, void* channel, void* agent, int processId, void* rfh, int forceIo) -> void {
                 original(channel, agent, processId, rfh, forceIo);
@@ -381,8 +372,7 @@ void NativeDevTools::installSetRendererInternalHook() {
                             onAttachToAgent(slot.session, agent, fio);
                     }
                 }
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook SetRendererInternal failed: {}", hook.error().message);
         return;
@@ -398,8 +388,7 @@ void NativeDevTools::installDetachHook() {
         logWarn("Debugger::Detach not found — DetachClient restoration disabled");
         return;
     }
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::DebuggerDetachFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::DebuggerDetachFn>(
             entry,
             [this](auto& original, void* dbg) -> std::uint64_t {
                 if (dbg) {
@@ -408,8 +397,7 @@ void NativeDevTools::installDetachHook() {
                         detachClientCleanup(ah, static_cast<char*>(dbg) + sym::kDbgClientOff);
                 }
                 return original(dbg);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook Debugger::Detach failed: {}", hook.error().message);
         return;
@@ -427,10 +415,7 @@ void NativeDevTools::installAutoAttachWiringFix() {
         logWarn("[autoattach] unexpected bytes @ {:#x} — skip (already fixed?)", site);
         return;
     }
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       patch = Memory::createPatch(site,
-                                           std::vector<std::uint8_t>(fix.fix.begin(), fix.fix.begin() + fix.len),
-                                           Memory::ResourceOptions{.owner = owner});
+    auto patch = Memory::CreatePatch(site, std::vector<std::uint8_t>(fix.fix.begin(), fix.fix.begin() + fix.len));
     if (!patch) {
         logError("[autoattach] patch failed: {}", patch.error().message);
         return;
@@ -445,14 +430,12 @@ void NativeDevTools::installCloseDevToolsHook() {
         logWarn("ISWC::CloseDevTools(orch) not found — close-funnel teardown disabled");
         return;
     }
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<sym::IswcCloseDevToolsOrchFn>(
+    auto hook = Memory::Hook::Inline::Create<sym::IswcCloseDevToolsOrchFn>(
             entry,
             [this](auto& original, void* iswc) -> void {
                 teardownCdpClient(iswc);
                 original(iswc);
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("hook ISWC::CloseDevTools failed: {}", hook.error().message);
         return;

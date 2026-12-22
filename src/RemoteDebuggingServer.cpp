@@ -1338,7 +1338,7 @@ void NativeDevTools::startRemoteDebuggingServer() {
         return;
     }
 
-    const auto mod = Memory::findModule(kModule);
+    const auto mod = Memory::FindModule(kModule);
     if (!mod)
         return;
 

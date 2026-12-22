@@ -7,8 +7,6 @@
 #include <map>
 #include <string>
 
-#include <CloverNT/API/Plugin/PluginManager.hpp>
-
 namespace ndt {
 
 using namespace sym;
@@ -144,8 +142,7 @@ void NativeDevTools::installBundledDataSourceHook() {
         logWarn("[dock] bundled DevTools pak unavailable — devtools:// resource supply disabled");
         return;
     }
-    const auto owner = Plugin::PluginManager::getPlugin(name());
-    auto       hook  = Memory::Hook::Inline::create<BundledStartDataReqFn>(
+    auto hook = Memory::Hook::Inline::Create<BundledStartDataReqFn>(
             entry,
             [this](auto& original, void* self, void* pathStr, void* callback) -> void {
                 std::string rel = readLibcxxString(pathStr);
@@ -170,8 +167,7 @@ void NativeDevTools::installBundledDataSourceHook() {
 #else
                 mCallbackRun(callback, obj); // callback = caller temp; consumes it, releases bytes
 #endif
-            },
-            Memory::Hook::Options{.owner = owner});
+            });
     if (!hook) {
         logError("[dock] hook StartBundledDataRequest failed: {}", hook.error().message);
         return;
