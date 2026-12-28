@@ -14,17 +14,13 @@ using namespace sym;
 
 namespace {
 
-    struct CdpClient {
-        const void*                       vtable; // DevToolsAgentHostClient vtable
-        NativeDevTools*                   self;
-        int                               pageId;      // >=0 for docked frontend, -1 for external WS/MCP client
-        void*                             agentHost;   // DevToolsAgentHost* (+1 ref owned by this client)
-        void*                             frontendRfh; // frontend RFH (docked only)
-        void*                             pageIswc;    // inspected page ISWC (docked only)
-        NativeDevTools::ExternalMsgFn*    onMessage;
-        NativeDevTools::ExternalClosedFn* onClosed;
-        void*                             user;
-    };
+    constexpr std::string_view kLiveMetricsWorldName = "DevTools Performance Metrics";
+    constexpr std::string_view kLiveMetricsBinding   = "__chromium_devtools_metrics_reporter";
+    constexpr std::int64_t     kKillCmdIdBase        = 2147400000LL;
+    constexpr std::uint64_t    kDrainTimeoutMs       = 500u;
+    constexpr std::string_view kKillLiveMetricsExpr =
+            "(()=>{try{window.__chromium_devtools_kill_live_metrics?.();}catch{}"
+            "try{delete window.__chromium_devtools_kill_live_metrics;delete window.getNodeForIndex;}catch{}})()";
 
     void* cdpDtor(void* thisp, unsigned int /*flags*/) {
         return thisp;
@@ -108,6 +104,13 @@ namespace {
 
 } // namespace
 
+void NativeDevTools::sOnDrainTimerFire(void* handle) {
+    auto* c = static_cast<CdpClient*>(UvTimer::userData(handle));
+    if (!c || !c->self)
+        return;
+    c->self->finalizeDrainingCdpClient(c, false);
+}
+
 void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg message) {
     auto* c = reinterpret_cast<CdpClient*>(client);
     if (!c || !c->self)
@@ -117,12 +120,28 @@ void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg mes
     if (!data || !size)
         return;
 
+    const std::string_view sv(reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
+    if (c->draining) {
+        if (sv.find("\"id\"") != std::string_view::npos) {
+            const auto j = nlohmann::json::parse(sv, nullptr, false);
+            if (j.is_object() && j.contains("id") && j["id"].is_number_integer()) {
+                const auto respId = j["id"].get<std::int64_t>();
+                std::erase(c->pendingKillIds, respId);
+                if (c->pendingKillIds.empty())
+                    c->drainTimer.restart(0u, &NativeDevTools::sOnDrainTimerFire);
+            }
+        }
+        return;
+    }
+
+    c->self->noteIncomingCdp(c, sv);
+
     if (c->onMessage) {
         c->onMessage(c->user, reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
         return;
     }
 
-    const std::string cdp(reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
+    const std::string cdp(sv);
     void* const       fresh = c->self->freshFrontendRfh(c->pageIswc);
     if (fresh) {
         std::string script = "DevToolsAPI.dispatchMessage(";
@@ -141,31 +160,52 @@ void NativeDevTools::sCdpDispatch(void* client, void* /*agentHost*/, SpanArg mes
     }
 }
 
+std::unique_ptr<NativeDevTools::CdpClient> NativeDevTools::takeCdpClient(const void* clientHandle) {
+    if (!clientHandle)
+        return {};
+    auto it = std::find_if(mCdpClients.begin(), mCdpClients.end(), [clientHandle](const auto& p) {
+        return p.get() == clientHandle;
+    });
+    if (it == mCdpClients.end())
+        return {};
+    auto owned = std::move(*it);
+    mCdpClients.erase(it);
+    return owned;
+}
+
+void NativeDevTools::destroyCdpClient(std::unique_ptr<CdpClient> owned, bool hostAlreadyClosed) {
+    if (!owned)
+        return;
+    owned->drainTimer.reset();
+    // Hold AgentHostRef on stack so host stays alive across DetachInternal and CdpClient deletion.
+    AgentHostRef host = std::move(owned->agentHost);
+    if (host && !hostAlreadyClosed)
+        detachClientCleanup(host.get(), owned.get());
+    owned.reset();
+}
+
 void NativeDevTools::sCdpAgentHostClosed(void* client, void* /*agentHost*/) {
     auto* c = reinterpret_cast<CdpClient*>(client);
     if (!c || !c->self)
         return;
     NativeDevTools* self = c->self;
-    self->logInfo("[cdp] AgentHostClosed (page={} client={})", c->pageId, client);
+    self->logInfo("[cdp] AgentHostClosed (page={} client={} draining={})", c->pageId, client, c->draining);
+    if (c->draining) {
+        self->finalizeDrainingCdpClient(c, true);
+        return;
+    }
     if (c->onMessage) {
         if (c->onClosed) {
-            auto* fn    = c->onClosed;
-            void* user  = c->user;
-            c->onClosed = nullptr;
+            auto* fn   = std::exchange(c->onClosed, nullptr);
+            void* user = c->user;
             fn(user);
         }
         return;
     }
 
-    auto it = std::find(self->mCdpClients.begin(), self->mCdpClients.end(), client);
-    if (it != self->mCdpClients.end())
-        self->mCdpClients.erase(it);
     void* const deadRfh = c->frontendRfh;
-    void* const host    = c->agentHost;
-    c->agentHost        = nullptr;
-    delete c;
-    if (host)
-        self->releaseAgentHost(host);
+    auto        owned   = self->takeCdpClient(client);
+    self->destroyCdpClient(std::move(owned), true);
     if (deadRfh)
         self->clearHostChannelRfh(deadRfh);
 }
@@ -179,98 +219,103 @@ void NativeDevTools::setupCdpClient(int pageId, void* pageIswc, void* frontendRf
         logWarn("[cdp] page content wc null — skip");
         return;
     }
-    for (void* p: mCdpClients) {
-        auto* ex = static_cast<CdpClient*>(p);
-        if (ex && ex->onMessage == nullptr && ex->pageId == pageId) {
+    for (const auto& ex: mCdpClients) {
+        if (ex && !ex->draining && ex->onMessage == nullptr && ex->pageId == pageId) {
             ex->frontendRfh = frontendRfh;
             logDebug("[cdp] page={} already attached — refreshed frontendRfh", pageId);
             return;
         }
     }
 
-    void* agentHost = nullptr;
+    void* rawHost = nullptr;
 #if NDT_ABI_ITANIUM
-    agentHost = mGetOrCreateFor(pageContentWc);
+    rawHost = mGetOrCreateFor(pageContentWc);
 #else
-    mGetOrCreateFor(&agentHost, pageContentWc);
+    mGetOrCreateFor(&rawHost, pageContentWc);
 #endif
+    auto agentHost = AgentHostRef::adopt(this, rawHost);
     if (!agentHost) {
         logWarn("[cdp] GetOrCreateFor returned null");
         return;
     }
 
-    auto* c        = new CdpClient{};
+    auto c         = std::make_unique<CdpClient>();
     c->vtable      = gCdpVtable;
     c->self        = this;
     c->pageId      = pageId;
-    c->agentHost   = agentHost;
+    c->agentHost   = std::move(agentHost);
     c->frontendRfh = frontendRfh;
     c->pageIswc    = pageIswc;
-    mCdpClients.push_back(c);
+    CdpClient* raw = c.get();
+    mCdpClients.push_back(std::move(c));
 
-    mAttachClientCall(agentHost, c);
+    if (!mAttachClientCall(raw->agentHost.get(), raw)) {
+        destroyCdpClient(takeCdpClient(raw), true);
+        logWarn("[cdp] frontend AttachClient rejected for page={}", pageId);
+        return;
+    }
     logInfo("[cdp] frontend client attached: page={} agentHost={} client={} rfh={}",
             pageId,
-            agentHost,
-            static_cast<void*>(c),
+            raw->agentHost.get(),
+            static_cast<void*>(raw),
             frontendRfh);
 }
 
-void* NativeDevTools::attachExternalCdpClient(void*             agentHost,
-                                              ExternalMsgFn*    onMsg,
-                                              ExternalClosedFn* onClosed,
-                                              void*             user) {
+bool NativeDevTools::isCdpClientAlive(const CdpClient* c) const {
+    if (!c)
+        return false;
+    return std::any_of(mCdpClients.begin(), mCdpClients.end(), [c](const auto& p) { return p.get() == c; });
+}
+
+ExternalCdpClientRef NativeDevTools::attachExternalCdpClient(void*             agentHost,
+                                                             ExternalMsgFn*    onMsg,
+                                                             ExternalClosedFn* onClosed,
+                                                             void*             user) {
     if (!mCdp || !agentHost || !onMsg)
-        return nullptr;
+        return {};
 
-    addRefAgentHost(agentHost);
-    auto* c      = new CdpClient{};
-    c->vtable    = gCdpVtable;
-    c->self      = this;
-    c->pageId    = -1;
-    c->agentHost = agentHost;
-    c->onMessage = onMsg;
-    c->onClosed  = onClosed;
-    c->user      = user;
-    mCdpClients.push_back(c);
+    auto c         = std::make_unique<CdpClient>();
+    c->vtable      = gCdpVtable;
+    c->self        = this;
+    c->pageId      = -1;
+    c->agentHost   = AgentHostRef::retain(this, agentHost);
+    c->onMessage   = onMsg;
+    c->onClosed    = onClosed;
+    c->user        = user;
+    CdpClient* raw = c.get();
+    mCdpClients.push_back(std::move(c));
 
-    if (!mAttachClientCall(agentHost, c)) {
-        std::erase(mCdpClients, static_cast<void*>(c));
-        delete c;
-        releaseAgentHost(agentHost);
+    if (!mAttachClientCall(agentHost, raw)) {
+        destroyCdpClient(takeCdpClient(raw), true);
         logWarn("[cdp] external AttachClient rejected for agentHost={}", agentHost);
-        return nullptr;
+        return {};
     }
-    logInfo("[cdp] external client attached: agentHost={} client={}", agentHost, static_cast<void*>(c));
-    return c;
+    logInfo("[cdp] external client attached: agentHost={} client={}", agentHost, static_cast<void*>(raw));
+    return ExternalCdpClientRef(this, raw);
 }
 
 void NativeDevTools::sendExternalCdp(void* clientHandle, const void* data, std::size_t len) {
     if (!mDispatchProtoSend || !clientHandle || !data || !len)
         return;
     auto* c = static_cast<CdpClient*>(clientHandle);
-    if (c->agentHost)
-        mDispatchProtoSend(c->agentHost, c, SpanArg{data, len});
+    if (!isCdpClientAlive(c) || c->draining || !c->agentHost)
+        return;
+    noteOutgoingCdp(c, std::string_view(static_cast<const char*>(data), len));
+    mDispatchProtoSend(c->agentHost.get(), c, SpanArg{data, len});
 }
 
 void NativeDevTools::teardownExternalCdpClient(void* clientHandle, bool hostAlreadyClosed) {
     if (!clientHandle)
         return;
-    auto it = std::find(mCdpClients.begin(), mCdpClients.end(), clientHandle);
-    if (it == mCdpClients.end())
+    auto* c = static_cast<CdpClient*>(clientHandle);
+    if (!isCdpClientAlive(c) || c->draining)
         return;
-    mCdpClients.erase(it);
+    c->onMessage = nullptr;
+    c->onClosed  = nullptr;
+    if (!hostAlreadyClosed && beginDrainLiveMetrics(c))
+        return;
 
-    auto* c          = static_cast<CdpClient*>(clientHandle);
-    c->onMessage     = nullptr;
-    c->onClosed      = nullptr;
-    void* const host = c->agentHost;
-    c->agentHost     = nullptr;
-    if (host && !hostAlreadyClosed)
-        detachClientCleanup(host, c);
-    delete c;
-    if (host)
-        releaseAgentHost(host);
+    destroyCdpClient(takeCdpClient(c), hostAlreadyClosed);
 }
 
 void* NativeDevTools::freshFrontendRfh(void* pageIswc) {
@@ -300,10 +345,10 @@ void NativeDevTools::runFrontendJs(void* rfh, const std::string& asciiScript) {
 void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len) {
     if (!mDispatchProtoSend || !data || !len)
         return;
-    for (void* p: mCdpClients) {
-        auto* c = static_cast<CdpClient*>(p);
-        if (c && c->onMessage == nullptr && c->pageId == pageId && c->agentHost) {
-            mDispatchProtoSend(c->agentHost, c, SpanArg{data, len});
+    for (const auto& c: mCdpClients) {
+        if (c && !c->draining && c->onMessage == nullptr && c->pageId == pageId && c->agentHost) {
+            noteOutgoingCdp(c.get(), std::string_view(static_cast<const char*>(data), len));
+            mDispatchProtoSend(c->agentHost.get(), c.get(), SpanArg{data, len});
             static int m = 0;
             if (++m <= 3 || m % 500 == 0)
                 logInfo("[cdp] <- frontend #{} ({}B)", m, len);
@@ -316,9 +361,8 @@ void NativeDevTools::sendCdpToPage(int pageId, const void* data, std::size_t len
 bool NativeDevTools::hasCdpClientForPage(int pageId) const {
     if (pageId < 0)
         return false;
-    for (void* p: mCdpClients) {
-        auto* c = static_cast<CdpClient*>(p);
-        if (c && c->onMessage == nullptr && c->pageId == pageId)
+    for (const auto& c: mCdpClients) {
+        if (c && !c->draining && c->onMessage == nullptr && c->pageId == pageId)
             return true;
     }
     return false;
@@ -328,23 +372,238 @@ void NativeDevTools::teardownCdpClient(void* pageIswc) {
     if (!pageIswc)
         return;
     for (auto it = mCdpClients.begin(); it != mCdpClients.end(); ++it) {
-        auto* c = static_cast<CdpClient*>(*it);
-        if (!c || c->onMessage != nullptr || c->pageIswc != pageIswc)
+        CdpClient* c = it->get();
+        if (!c || c->draining || c->onMessage != nullptr || c->pageIswc != pageIswc)
             continue;
         const int   pid     = c->pageId;
         void* const deadRfh = c->frontendRfh;
-        void* const host    = c->agentHost;
-        mCdpClients.erase(it);
-        if (host)
-            detachClientCleanup(host, c);
-        delete c;
-        if (host)
-            releaseAgentHost(host);
         if (deadRfh)
             clearHostChannelRfh(deadRfh);
+        if (beginDrainLiveMetrics(c)) {
+            logInfo("[dock] teardownCdpClient page={} (draining LiveMetrics before detach)", pid);
+            return;
+        }
+        destroyCdpClient(takeCdpClient(c), false);
         logInfo("[dock] teardownCdpClient page={} (devtools wc destroyed)", pid);
         return;
     }
+}
+
+void NativeDevTools::noteOutgoingCdp(CdpClient* c, std::string_view message) {
+    if (!c || (message.find(kLiveMetricsWorldName) == std::string_view::npos &&
+               message.find(kLiveMetricsBinding) == std::string_view::npos)) {
+        return;
+    }
+    const auto j = nlohmann::json::parse(message, nullptr, false);
+    if (!j.is_object() || !j.contains("method") || !j["method"].is_string())
+        return;
+    const auto& method = j["method"].get_ref<const std::string&>();
+    const auto  params = (j.contains("params") && j["params"].is_object()) ? &j["params"] : nullptr;
+    if (!params)
+        return;
+
+    bool activates = false;
+    if (method == "Page.addScriptToEvaluateOnNewDocument") {
+        activates = params->contains("worldName") && (*params)["worldName"].is_string() &&
+                    (*params)["worldName"].get_ref<const std::string&>() == kLiveMetricsWorldName;
+    } else if (method == "Runtime.addBinding") {
+        activates = (params->contains("name") && (*params)["name"].is_string() &&
+                     (*params)["name"].get_ref<const std::string&>() == kLiveMetricsBinding) ||
+                    (params->contains("executionContextName") && (*params)["executionContextName"].is_string() &&
+                     (*params)["executionContextName"].get_ref<const std::string&>() == kLiveMetricsWorldName);
+    }
+    if (!activates)
+        return;
+
+    const std::string sessionId =
+            (j.contains("sessionId") && j["sessionId"].is_string()) ? j["sessionId"].get<std::string>() : std::string{};
+    if (std::find(c->liveMetricsSessions.begin(), c->liveMetricsSessions.end(), sessionId) ==
+        c->liveMetricsSessions.end()) {
+        c->liveMetricsSessions.push_back(sessionId);
+    }
+}
+
+void NativeDevTools::noteIncomingCdp(CdpClient* c, std::string_view message) {
+    if (!c)
+        return;
+    const bool hasWorld = message.find(kLiveMetricsWorldName) != std::string_view::npos;
+    if (!hasWorld && c->liveMetricsContexts.empty())
+        return;
+
+    if (hasWorld && message.find("Runtime.executionContextCreated") != std::string_view::npos) {
+        const auto j = nlohmann::json::parse(message, nullptr, false);
+        if (!j.is_object() || !j.contains("method") || !j["method"].is_string() ||
+            j["method"].get_ref<const std::string&>() != "Runtime.executionContextCreated") {
+            return;
+        }
+        if (!j.contains("params") || !j["params"].is_object() || !j["params"].contains("context") ||
+            !j["params"]["context"].is_object()) {
+            return;
+        }
+        const auto& ctx = j["params"]["context"];
+        if (!ctx.contains("id") || !ctx["id"].is_number_integer() || !ctx.contains("name") || !ctx["name"].is_string() ||
+            ctx["name"].get_ref<const std::string&>() != kLiveMetricsWorldName) {
+            return;
+        }
+        if (ctx.contains("auxData") && ctx["auxData"].is_object() && ctx["auxData"].contains("isDefault") &&
+            ctx["auxData"]["isDefault"].is_boolean() && ctx["auxData"]["isDefault"].get<bool>()) {
+            return;
+        }
+        const std::string sessionId = (j.contains("sessionId") && j["sessionId"].is_string())
+                                              ? j["sessionId"].get<std::string>()
+                                              : std::string{};
+        const auto        ctxId     = ctx["id"].get<std::int64_t>();
+        const bool        exists    = std::any_of(c->liveMetricsContexts.begin(),
+                                                  c->liveMetricsContexts.end(),
+                                                  [&](const LiveMetricsCtx& e) {
+                                                      return e.sessionId == sessionId && e.contextId == ctxId;
+                                                  });
+        if (!exists)
+            c->liveMetricsContexts.push_back({sessionId, ctxId});
+        return;
+    }
+
+    if (c->liveMetricsContexts.empty())
+        return;
+
+    const bool isDestroyed = message.find("Runtime.executionContextDestroyed") != std::string_view::npos;
+    const bool isCleared   = !isDestroyed && message.find("Runtime.executionContextsCleared") != std::string_view::npos;
+    const bool isDetached  = !isDestroyed && !isCleared && message.find("Target.detachedFromTarget") != std::string_view::npos;
+    if (!isDestroyed && !isCleared && !isDetached)
+        return;
+
+    const auto j = nlohmann::json::parse(message, nullptr, false);
+    if (!j.is_object() || !j.contains("method") || !j["method"].is_string())
+        return;
+    const auto& method = j["method"].get_ref<const std::string&>();
+    if (isDestroyed && method == "Runtime.executionContextDestroyed") {
+        if (!j.contains("params") || !j["params"].is_object() || !j["params"].contains("executionContextId") ||
+            !j["params"]["executionContextId"].is_number_integer()) {
+            return;
+        }
+        const std::string sessionId = (j.contains("sessionId") && j["sessionId"].is_string())
+                                              ? j["sessionId"].get<std::string>()
+                                              : std::string{};
+        const auto        ctxId     = j["params"]["executionContextId"].get<std::int64_t>();
+        std::erase_if(c->liveMetricsContexts, [&](const LiveMetricsCtx& e) {
+            return e.sessionId == sessionId && e.contextId == ctxId;
+        });
+    } else if (isCleared && method == "Runtime.executionContextsCleared") {
+        const std::string sessionId = (j.contains("sessionId") && j["sessionId"].is_string())
+                                              ? j["sessionId"].get<std::string>()
+                                              : std::string{};
+        std::erase_if(c->liveMetricsContexts, [&](const LiveMetricsCtx& e) { return e.sessionId == sessionId; });
+    } else if (isDetached && method == "Target.detachedFromTarget") {
+        if (!j.contains("params") || !j["params"].is_object() || !j["params"].contains("sessionId") ||
+            !j["params"]["sessionId"].is_string()) {
+            return;
+        }
+        const auto& detachedId = j["params"]["sessionId"].get_ref<const std::string&>();
+        std::erase_if(c->liveMetricsContexts, [&](const LiveMetricsCtx& e) { return e.sessionId == detachedId; });
+        std::erase(c->liveMetricsSessions, detachedId);
+    }
+}
+
+NativeDevTools::CdpClient* NativeDevTools::findOtherRootLiveMetricsClient(void*            agentHost,
+                                                                          const CdpClient* excludeClient) const {
+    if (!agentHost)
+        return nullptr;
+    for (const auto& other: mCdpClients) {
+        if (other && other.get() != excludeClient && !other->draining && other->agentHost.get() == agentHost &&
+            std::find(other->liveMetricsSessions.begin(), other->liveMetricsSessions.end(), std::string{}) !=
+                    other->liveMetricsSessions.end()) {
+            return other.get();
+        }
+    }
+    return nullptr;
+}
+
+bool NativeDevTools::beginDrainLiveMetrics(CdpClient* c) {
+    if (!c || c->draining || !c->agentHost || !mDispatchProtoSend || c->liveMetricsSessions.empty() ||
+        c->liveMetricsContexts.empty()) {
+        return false;
+    }
+
+    auto* const                 otherRoot = findOtherRootLiveMetricsClient(c->agentHost.get(), c);
+    std::vector<LiveMetricsCtx> targets;
+    targets.reserve(c->liveMetricsContexts.size());
+    for (const auto& ctx: c->liveMetricsContexts) {
+        if (ctx.sessionId.empty() && otherRoot) {
+            // Transfer root-session LiveMetrics context ownership to the surviving client on the same host
+            // so the last closing client drains all remaining isolated worlds without disrupting active peers.
+            const bool exists = std::any_of(
+                    otherRoot->liveMetricsContexts.begin(),
+                    otherRoot->liveMetricsContexts.end(),
+                    [&](const LiveMetricsCtx& e) {
+                        return e.sessionId == ctx.sessionId && e.contextId == ctx.contextId;
+                    });
+            if (!exists)
+                otherRoot->liveMetricsContexts.push_back(ctx);
+            continue;
+        }
+        targets.push_back(ctx);
+    }
+    if (targets.empty())
+        return false;
+
+    std::vector<std::string> payloads;
+    payloads.reserve(targets.size());
+    std::vector<std::int64_t> killIds;
+    killIds.reserve(targets.size());
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const std::int64_t kid = kKillCmdIdBase + static_cast<std::int64_t>(i);
+        nlohmann::json     cmd = {
+                {"id", kid},
+                {"method", "Runtime.evaluate"},
+                {"params",
+                 {
+                         {"expression", kKillLiveMetricsExpr},
+                         {"contextId", targets[i].contextId},
+                         {"silent", true},
+                         {"returnByValue", true},
+                 }},
+        };
+        if (!targets[i].sessionId.empty())
+            cmd["sessionId"] = targets[i].sessionId;
+        payloads.push_back(cmd.dump());
+        killIds.push_back(kid);
+    }
+
+    auto hostGuard = AgentHostRef::retain(this, c->agentHost.get());
+    if (!c->drainTimer.start(this, browserUvLoop(), kDrainTimeoutMs, &NativeDevTools::sOnDrainTimerFire, c)) {
+        // Fallback if libuv timers are unavailable: still enqueue kill commands before immediate detach.
+        for (const auto& payload: payloads) {
+            if (!isCdpClientAlive(c))
+                break;
+            mDispatchProtoSend(hostGuard.get(), c, SpanArg{payload.data(), payload.size()});
+        }
+        return false;
+    }
+
+    c->draining       = true;
+    c->pageId         = -1;
+    c->pageIswc       = nullptr;
+    c->frontendRfh    = nullptr;
+    c->onMessage      = nullptr;
+    c->onClosed       = nullptr;
+    c->pendingKillIds = std::move(killIds);
+
+    logInfo("[cdp] killing {} LiveMetrics context(s) before detach (host={})", payloads.size(), hostGuard.get());
+    for (const auto& payload: payloads) {
+        if (!isCdpClientAlive(c))
+            break;
+        mDispatchProtoSend(hostGuard.get(), c, SpanArg{payload.data(), payload.size()});
+    }
+    return true;
+}
+
+void NativeDevTools::finalizeDrainingCdpClient(CdpClient* c, bool hostAlreadyClosed) {
+    auto owned = takeCdpClient(c);
+    if (!owned)
+        return;
+    void* const host = owned->agentHost.get();
+    destroyCdpClient(std::move(owned), hostAlreadyClosed);
+    logInfo("[cdp] LiveMetrics drain finalized (host={} hostClosed={})", host, hostAlreadyClosed);
 }
 
 void NativeDevTools::addRefAgentHost(void* host) {

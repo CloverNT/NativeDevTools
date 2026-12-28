@@ -11,16 +11,6 @@ using namespace sym;
 
 namespace {
 
-    struct HostChannel {
-        const void*     implVtable; // this; impl vtable = gHostImplVtable; also stub.sink_'s target
-        NativeDevTools* self;
-        void*           hostEc;      // InterfaceEndpointClient (written by BindImpl)
-        std::string     targetKey;   // route key (devtools target webContents id, from the URL)
-        const void*     stubVtable;  // QQ DevToolsFrontendHost stub vtable
-        void*           stubSink;    // == this (the impl)
-        void*           frontendRfh; // frontend frame RFH (prefs/getHostConfig ack target)
-    };
-
     const void* gHostImplVtable[] = {
             reinterpret_cast<const void*>(&NativeDevTools::sHostImplDtor),
 #if NDT_ABI_ITANIUM
@@ -156,6 +146,10 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
     NativeDevTools* self = ch ? ch->self : nullptr;
     if (!self || !dictValue)
         return;
+    auto dictGuard = makeScopeExit([&] {
+        if (kHandlerOwnsDict && self->mDictDtor)
+            self->mDictDtor(dictValue);
+    });
     const void*       mv     = dictFindValue(dictValue, "method");
     const std::string method = (mv && valueTag(mv) == 4) ? readLibcxxString(mv) : std::string{};
     const void*       iv     = dictFindValue(dictValue, "id");
@@ -180,15 +174,11 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
                 }
             }
         }
-        if (kHandlerOwnsDict && self->mDictDtor)
-            self->mDictDtor(dictValue);
         return;
     }
 
     if (method == "closeWindow") {
         self->closeDock(toInt(ch->targetKey));
-        if (kHandlerOwnsDict && self->mDictDtor)
-            self->mDictDtor(dictValue);
         return;
     }
     if (method == "dispatchProtocolMessage") {
@@ -200,8 +190,6 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
                 self->sendCdpToPage(toInt(ch->targetKey), cdp.data(), cdp.size());
             }
         }
-        if (kHandlerOwnsDict && self->mDictDtor)
-            self->mDictDtor(dictValue);
         return;
     }
     nlohmann::json params = nlohmann::json::array();
@@ -289,15 +277,13 @@ void NativeDevTools::sHostImplDispatch(void* implThis, void* dictValue) {
         } else
             ack(nlohmann::json::object()); // getHostConfig etc. -> {}
     }
-    if (kHandlerOwnsDict && self->mDictDtor)
-        self->mDictDtor(dictValue);
 }
 
 bool NativeDevTools::isHostChannel(void* p) const {
     if (!p)
         return false;
-    for (void* ch: mHostChannels)
-        if (ch == p)
+    for (const auto& ch: mHostChannels)
+        if (ch.get() == p)
             return true;
     return false;
 }
@@ -320,7 +306,7 @@ void NativeDevTools::installFrontendImplDispatchHook() {
         logError("[frontend] hook DispatchEmbedderMessage failed: {}", hook.error().message);
         return;
     }
-    mFhImplDispatchHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mFhImplDispatchHook = std::move(hook.value());
     logInfo("[frontend] hooked DevToolsFrontendHostImpl::DispatchEmbedderMessage @ {:#x}", entry);
 #endif
 }
@@ -328,10 +314,9 @@ void NativeDevTools::installFrontendImplDispatchHook() {
 void NativeDevTools::clearHostChannelRfh(void* deadRfh) {
     if (!deadRfh)
         return;
-    for (void* p: mHostChannels) {
-        auto* ch = static_cast<HostChannel*>(p);
+    for (const auto& ch: mHostChannels) {
         if (ch && ch->frontendRfh == deadRfh)
-            ch->frontendRfh = nullptr;
+            ch->clearEndpoints();
     }
 }
 
@@ -341,8 +326,8 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
         logWarn("[frontend] null provider — skip Create");
         return;
     }
-    if (!mGetAssocProxy || !mSiehCtor || !mCreatePair) {
-        logWarn("[frontend] send primitives missing — skip");
+    if (!mGetAssocProxy || !mSiehCtor || !mCreatePair || !mSessBind || !mNew || !mPassThroughCtor) {
+        logWarn("[frontend] send/bind primitives missing — skip");
         return;
     }
     void* proxy =
@@ -351,83 +336,83 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
         logWarn("[frontend] null provider proxy — skip");
         return;
     }
-
-    void *hFrontendRemote = nullptr, *hFrontendReceiver = nullptr;
-    mSiehCtor(&hFrontendRemote);
-    mSiehCtor(&hFrontendReceiver);
-    mCreatePair(&hFrontendRemote, &hFrontendReceiver);
-    std::string ifaceName = kNameDevToolsFrontend;
-    mGetAssocProxy(proxy, &ifaceName, &hFrontendReceiver);
-    releaseSieh(&hFrontendReceiver);
-
-    if (!mSessBind || !mNew || !mPassThroughCtor) {
-        logWarn("[frontend] remote bind primitives missing");
+    void* vFrontend = mNew(8);
+    if (!vFrontend) {
+        logWarn("[frontend] PassThroughFilter allocation failed");
         return;
     }
+
+    ScopedSieh hFrontendRemote(this);
+    ScopedSieh hFrontendReceiver(this);
+    mCreatePair(hFrontendRemote.slot(), hFrontendReceiver.slot());
+    std::string ifaceName = kNameDevToolsFrontend;
+    mGetAssocProxy(proxy, &ifaceName, hFrontendReceiver.slot());
+    hFrontendReceiver.reset();
+
     struct {
         void*         ec;
         std::uint32_t version;
         std::uint32_t pad;
     } frontendState{};
-    void* vFrontend = mNew(8);
     mPassThroughCtor(vFrontend);
     mSessBind(&frontendState,
-              &hFrontendRemote,
+              hFrontendRemote.slot(),
               0u,
               &vFrontend,
               nullptr,
               reinterpret_cast<const void*>(mNameFrontend),
               reinterpret_cast<void*>(mCbInfo),
               reinterpret_cast<void*>(mCbName));
-    releaseSieh(&hFrontendRemote);
-    void* const frontendEc = frontendState.ec;
+    hFrontendRemote.reset();
+    ScopedVirtualPtr frontendEc(frontendState.ec);
     if (!frontendEc) {
         logWarn("[frontend] null frontendEc — skip SetupDevToolsFrontend");
         return;
     }
 
-    void *hHostPass = nullptr, *hHostBind = nullptr;
-    mSiehCtor(&hHostPass);
-    mSiehCtor(&hHostBind);
-    mCreatePair(&hHostPass, &hHostBind);
-
+    const bool canSendSetup = mMojoMsgCtor && mMsgAlloc && mHdrInit24 && mSerString && mSerRemote && mSiehCopy &&
+                              mSendMsg && mMsgDtor;
+    ScopedSieh   hHostPass(this);
+    HostChannel* boundChannel = nullptr;
     if (mHostBind && mNew && mPassThroughCtor) {
         void* const accept = rd(reinterpret_cast<const void*>(mFhStubVtable + kFhStubAcceptSlotOff));
         const bool  vtok   = accept == reinterpret_cast<void*>(mFhAcceptWrapper);
         if (!vtok) {
             logWarn("[frontend] stub vtable identity check failed — skip receiver bind");
-        } else {
+        } else if (canSendSetup) {
             const std::string newKey = parseTargetKey(url);
-            for (void* p: mHostChannels) {
-                auto* old = static_cast<HostChannel*>(p);
+            for (const auto& old: mHostChannels) {
                 if (old && old->frontendRfh && old->targetKey == newKey)
-                    old->frontendRfh = nullptr;
+                    old->clearEndpoints();
             }
             HostChannel* ch     = nullptr;
             bool         reused = false;
-            for (void* p: mHostChannels) {
-                auto* ex = static_cast<HostChannel*>(p);
+            for (const auto& ex: mHostChannels) {
                 if (ex && ex->frontendRfh == nullptr) {
-                    ch     = ex;
+                    ch     = ex.get();
                     reused = true;
                     break;
                 }
             }
             if (!ch) {
-                ch = new HostChannel{};
-                mHostChannels.push_back(ch);
+                auto created = std::make_unique<HostChannel>();
+                ch           = created.get();
+                mHostChannels.push_back(std::move(created));
             }
-            if (ch) {
+            if (void* vHost = ch ? mNew(8) : nullptr) {
+                ScopedSieh hHostBind(this);
+                mCreatePair(hHostPass.slot(), hHostBind.slot());
+                ch->clearEndpoints();
                 ch->implVtable  = gHostImplVtable;
                 ch->self        = this;
                 ch->targetKey   = newKey;
                 ch->stubVtable  = reinterpret_cast<const void*>(mFhStubVtable);
                 ch->stubSink    = ch; // sink_ = impl = &channel
                 ch->frontendRfh = rfh;
-                void* vHost     = mNew(8);
                 mPassThroughCtor(vHost);
-                mHostBind(&ch->hostEc,
-                          &hHostBind,
+                void* rawHostEc = nullptr;
+                mHostBind(&rawHostEc,
+                          hHostBind.slot(),
                           &ch->stubVtable,
                           &vHost,
                           SpanArg{nullptr, 0}, // no sync methods
@@ -436,7 +421,9 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
                           reinterpret_cast<const void*>(mNameFrontendHost),
                           reinterpret_cast<void*>(mCbInfo),
                           reinterpret_cast<void*>(mCbName));
-                releaseSieh(&hHostBind);
+                ch->hostEc.reset(*this, rawHostEc);
+                hHostBind.reset();
+                boundChannel = ch;
                 logInfo("[frontend] DevToolsFrontendHost receiver bound ({}): target=\"{}\" channels={}",
                         reused ? "reused" : "new",
                         ch->targetKey,
@@ -447,7 +434,9 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
         logWarn("[frontend] receiver bind primitives missing — no embedder messages");
     }
 
-    sendSetupDevToolsFrontend(frontendEc, compatScript(), hHostPass);
+    sendSetupDevToolsFrontend(frontendEc.get(), compatScript(), std::move(hHostPass));
+    if (boundChannel)
+        boundChannel->frontendEc = std::move(frontendEc);
 
     // Attach the native CDP client for clovernt_target.
     if (mCdp) {
@@ -461,19 +450,19 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
     }
 }
 
-void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::string& apiScript, void* hHostPass) {
+void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::string& apiScript, ScopedSieh hHostPass) {
     if (!mMojoMsgCtor || !mMsgAlloc || !mHdrInit24 || !mSerString || !mSerRemote || !mSiehCopy || !mSendMsg ||
         !mMsgDtor) {
         logWarn("[frontend] SetupDevToolsFrontend send primitives missing — skip");
         return;
     }
     alignas(16) std::uint8_t msg[0x80] = {0};
-    mMojoMsgCtor(msg, 0, 0, 0);                           // mojo::Message(ordinal=0, flags=0, size=0)
-    const std::uint64_t off     = mMsgAlloc(msg + 8, 24); // allocate 24B payload, returns buffer offset
-    char*               bufbase = rd<char*>(msg + 0x18);
+    mMojoMsgCtor(msg, 0, 0, 0); // mojo::Message(ordinal=0, flags=0, size=0)
+    auto                msgGuard = makeScopeExit([&] { mMsgDtor(msg); });
+    const std::uint64_t off      = mMsgAlloc(msg + 8, 24); // allocate 24B payload, returns buffer offset
+    char*               bufbase  = rd<char*>(msg + 0x18);
     if (!bufbase) {
         logWarn("[frontend] setup: null bufbase");
-        mMsgDtor(msg);
         return;
     }
     mHdrInit24(bufbase + off); // struct header {24, 0}
@@ -486,7 +475,6 @@ void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::stri
     bufbase = rd<char*>(msg + 0x18); // re-read: mSerString may have grown (relocated) the buffer
     if (!bufbase) {
         logWarn("[frontend] setup: re-read bufbase failed");
-        mMsgDtor(msg);
         return;
     }
     const std::int64_t dataloc = (st.pos != -1) ? (reinterpret_cast<std::int64_t>(bufbase) + st.pos) : 0;
@@ -498,16 +486,15 @@ void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::stri
         void*         handle;
         std::uint32_t version;
         std::uint32_t pad;
-    } hostStruct{hHostPass, 0, 0};
-    void* hostCopy = nullptr;
-    mSiehCopy(&hostCopy, &hostStruct);
+    } hostStruct{hHostPass.release(), 0, 0};
+    auto       releaseHostStruct = makeScopeExit([&] { releaseSieh(&hostStruct.handle); });
+    ScopedSieh hostCopy(this, false);
+    mSiehCopy(hostCopy.slot(), &hostStruct);
     bufbase = rd<char*>(msg + 0x18);
-    mSerRemote(&hostCopy, hostStruct.version, msg, bufbase + off + 16);
-    releaseSieh(&hostCopy);
-    releaseSieh(&hostStruct.handle);
+    mSerRemote(hostCopy.slot(), hostStruct.version, msg, bufbase + off + 16);
+    hostCopy.reset();
 
     mSendMsg(frontendEc, msg);
-    mMsgDtor(msg);
     logInfo("[frontend] SetupDevToolsFrontend sent (api_script {} bytes)", apiScript.size());
 }
 
@@ -620,7 +607,7 @@ void NativeDevTools::installReadyToCommitHook() {
         logError("[frontend] hook ReadyToCommitNavigation failed: {}", hook.error().message);
         return;
     }
-    mReadyToCommitHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mReadyToCommitHook = std::move(hook.value());
     logInfo("[frontend] hooked ReadyToCommitNavigation @ {:#x}", entry);
     installFrontendImplDispatchHook();
 }
@@ -661,16 +648,16 @@ void NativeDevTools::resolveContextEntry() {
 #if NDT_ABI_ITANIUM
         alignas(16) unsigned char hs[32] = {};
         openHandleScope(iso, hs);
+        auto hsGuard = makeScopeExit([&] { closeHandleScope(hs); });
 #endif
         if (void* ctx = currentContext(iso))
             if (void* env = mGetCurrentEnv(ctx)) {
                 mNodeEnv.store(env, std::memory_order_relaxed);
+                if (mGetEventLoop && !mBrowserUvLoop)
+                    mBrowserUvLoop = mGetEventLoop(iso);
                 logInfo("[context] captured node env at load");
                 tryStartRemoteDebuggingOnLoop(iso);
             }
-#if NDT_ABI_ITANIUM
-        closeHandleScope(hs);
-#endif
     }
     if (mNodeEnv.load(std::memory_order_relaxed))
         return;
@@ -682,15 +669,19 @@ void NativeDevTools::resolveContextEntry() {
                 if (!mNodeEnv.load(std::memory_order_relaxed) && ctx)
                     if (void* env = mGetCurrentEnv(ctx)) {
                         mNodeEnv.store(env, std::memory_order_relaxed);
-                        if (mIsolateGetCurrent)
-                            tryStartRemoteDebuggingOnLoop(mIsolateGetCurrent());
+                        if (mIsolateGetCurrent) {
+                            void* iso = mIsolateGetCurrent();
+                            if (iso && mGetEventLoop && !mBrowserUvLoop)
+                                mBrowserUvLoop = mGetEventLoop(iso);
+                            tryStartRemoteDebuggingOnLoop(iso);
+                        }
                     }
             });
     if (!hook) {
         logError("[context] hook v8::Context::Enter failed: {}", hook.error().message);
         return;
     }
-    mCtxEnterHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mCtxEnterHook = std::move(hook.value());
     logInfo("[context] Context::Enter capture hook installed");
 }
 
@@ -825,7 +816,7 @@ void NativeDevTools::installF12Hook() {
                 void* const table    = reinterpret_cast<void*>(mWebContentsTable);
                 int         pageId   = -1;
                 void*       pageIswc = nullptr;
-                for (int id = 1; id <= 256; ++id) {
+                for (int id = 1; id <= 16384; ++id) {
                     void* apiwc = mFromId(table, id);
                     if (!apiwc)
                         continue;
@@ -855,7 +846,7 @@ void NativeDevTools::installF12Hook() {
         logError("[f12] hook PreHandleKeyboardEvent failed: {}", hook.error().message);
         return;
     }
-    mF12Hook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mF12Hook = std::move(hook.value());
     logInfo("[f12] hooked PreHandleKeyboardEvent @ {:#x}", entry);
 }
 

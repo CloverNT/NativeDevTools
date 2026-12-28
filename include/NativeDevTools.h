@@ -19,6 +19,7 @@
 #include <CloverNT/API/Plugin/PluginBase.hpp>
 
 #include "Platform.h"
+#include "ScopedResources.h"
 #include "Symbols.h"
 
 namespace ndt {
@@ -41,28 +42,80 @@ public:
     static void sCdpDispatch(void* client, void* agentHost, sym::SpanArg message); // DispatchProtocolMessage
     static void sCdpAgentHostClosed(void* client, void* agentHost);                // AgentHostClosed
     static void sEnumObserverCreated(void* observer, void* agentHost);
+    static void sOnDrainTimerFire(void* handle);
 
-    void*              createBrowserAgentHost();
-    void*              getAgentHostForId(std::string_view id);
-    void               materializeAllAgentHosts();
-    std::vector<void*> enumerateAllAgentHosts();
-    std::string        agentHostString(void* host, std::size_t vtOff);
-    std::string        agentHostGurl(void* host, std::size_t vtOff);
-    bool               agentHostBool(void* host, std::size_t vtOff);
-    void*              agentHostPtr(void* host, std::size_t vtOff);
-    void               addRefAgentHost(void* host);
-    void               releaseAgentHost(void* host);
-    const std::string* decodeResource(const std::string& rel);
+    AgentHostRef              createBrowserAgentHost();
+    AgentHostRef              getAgentHostForId(std::string_view id);
+    void                      materializeAllAgentHosts();
+    std::vector<AgentHostRef> enumerateAllAgentHosts();
+    std::string               agentHostString(void* host, std::size_t vtOff);
+    std::string               agentHostGurl(void* host, std::size_t vtOff);
+    bool                      agentHostBool(void* host, std::size_t vtOff);
+    void*                     agentHostPtr(void* host, std::size_t vtOff);
+    void                      addRefAgentHost(void* host);
+    void                      releaseAgentHost(void* host);
+    const std::string*        decodeResource(const std::string& rel);
 
-    void* attachExternalCdpClient(void* agentHost, ExternalMsgFn* onMsg, ExternalClosedFn* onClosed, void* user);
-    void  sendExternalCdp(void* clientHandle, const void* data, std::size_t len);
-    void  teardownExternalCdpClient(void* clientHandle, bool hostAlreadyClosed = false);
+    ExternalCdpClientRef attachExternalCdpClient(void*             agentHost,
+                                                 ExternalMsgFn*    onMsg,
+                                                 ExternalClosedFn* onClosed,
+                                                 void*             user);
+
+    static void virtualDelete(void* obj);
+    void        freeGurlStorage(void* gurl) const;
 
 private:
+    friend class AgentHostRef;
+    friend class DeferredVirtualPtr;
+    friend class ScopedSieh;
+    friend class UvTimer;
+    friend class ExternalCdpClientRef;
+
+    struct LiveMetricsCtx {
+        std::string  sessionId;
+        std::int64_t contextId{};
+    };
+
+    struct HostChannel {
+        const void*        implVtable{}; // MUST stay at offset 0: impl vtable = gHostImplVtable; stub.sink_ target
+        NativeDevTools*    self{};
+        DeferredVirtualPtr hostEc;      // InterfaceEndpointClient (written by HostBind)
+        ScopedVirtualPtr   frontendEc;  // InterfaceEndpointClient (outbound DevToolsFrontend remote)
+        std::string        targetKey;   // route key (devtools target webContents id, from the URL)
+        const void*        stubVtable{};// QQ DevToolsFrontendHost stub vtable
+        void*              stubSink{};  // == this (the impl)
+        void*              frontendRfh{};
+
+        void clearEndpoints() {
+            frontendRfh = nullptr;
+            frontendEc.reset();
+            hostEc.reset();
+        }
+    };
+
+    struct CdpClient {
+        const void*                       vtable{}; // MUST stay at offset 0: DevToolsAgentHostClient vtable
+        NativeDevTools*                   self{};
+        int                               pageId{-1}; // >=0 for docked frontend, -1 for external WS/MCP client
+        AgentHostRef                      agentHost;  // DevToolsAgentHost* (+1 ref owned by this client)
+        void*                             frontendRfh{};
+        void*                             pageIswc{};
+        NativeDevTools::ExternalMsgFn*    onMessage{};
+        NativeDevTools::ExternalClosedFn* onClosed{};
+        void*                             user{};
+        std::vector<std::string>          liveMetricsSessions;
+        std::vector<LiveMetricsCtx>       liveMetricsContexts;
+        std::vector<std::int64_t>         pendingKillIds;
+        UvTimer                           drainTimer;
+        bool                              draining{};
+    };
     bool  resolveSessionSymbols();
     bool  resolveChannelSymbols();
     bool  resolveAppHandlers();
     bool  resolveDiscoverySymbols();
+    void  resolveUvTimerApi();
+    void* browserUvLoop();
+    void  deferVirtualDelete(void* obj);
     void  installAttachClientHook();
     void  installChildSessionHooks();
     void  installDiscoveryHooks();
@@ -95,7 +148,7 @@ private:
     static const void*   dictFindValue(const void* dict, std::string_view key);
     const std::string&   compatScript();
     void                 onFrontendFrameCommitted(void* rfh, const std::string& url);
-    void                 sendSetupDevToolsFrontend(void* frontendEc, const std::string& apiScript, void* hHostPass);
+    void                 sendSetupDevToolsFrontend(void* frontendEc, const std::string& apiScript, ScopedSieh hHostPass);
     void                 runFrontendJs(void* rfh, const std::string& asciiScript);
     void*                freshFrontendRfh(void* pageIswc);
     void                 sendCdpToPage(int pageId, const void* data, std::size_t len);
@@ -124,9 +177,19 @@ private:
     void onAttachToAgent(void* session, void* agent, char forceIo);
     void buildRendererChannel(char* session, void* agent, char forceIo);
 
-    void setupCdpClient(int pageId, void* pageIswc, void* frontendRfh);
-    void teardownCdpClient(void* pageIswc);
-    bool hasCdpClientForPage(int pageId) const;
+    void                       sendExternalCdp(void* clientHandle, const void* data, std::size_t len);
+    void                       teardownExternalCdpClient(void* clientHandle, bool hostAlreadyClosed = false);
+    void                       setupCdpClient(int pageId, void* pageIswc, void* frontendRfh);
+    void                       teardownCdpClient(void* pageIswc);
+    bool                       hasCdpClientForPage(int pageId) const;
+    bool                       isCdpClientAlive(const CdpClient* c) const;
+    bool                       beginDrainLiveMetrics(CdpClient* c);
+    void                       finalizeDrainingCdpClient(CdpClient* c, bool hostAlreadyClosed);
+    std::unique_ptr<CdpClient> takeCdpClient(const void* clientHandle);
+    void                       destroyCdpClient(std::unique_ptr<CdpClient> owned, bool hostAlreadyClosed);
+    void                       noteOutgoingCdp(CdpClient* c, std::string_view message);
+    void                       noteIncomingCdp(CdpClient* c, std::string_view message);
+    CdpClient*                 findOtherRootLiveMetricsClient(void* agentHost, const CdpClient* excludeClient) const;
 
     void* createDevToolsWc(void* pageWc, void* pageIswc, const std::string& url);
     void  createAndDockDevTools(int pageId);
@@ -297,31 +360,6 @@ private:
     std::string mCompatScript;
     bool        mCompatLoaded{};
 
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::AttachClientFn>>          mHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::AttachToAgentFn>>         mAttachHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::ForceDetachAllFn>>        mDrainHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::ForceDetachAllFn>>        mDrainVirtualHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::SetRendererInternalFn>>   mSetRendererHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::FhImplDispatchFn>>        mFhImplDispatchHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::DebuggerDetachFn>>        mDetachHook;
-    Memory::PatchHandle                                                       mAutoAttachPatch;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::ReadyToCommitFn>>         mReadyToCommitHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::IswcCloseDevToolsOrchFn>> mCloseDevToolsHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::BundledStartDataReqFn>>   mBundledHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::PreHandleKeyboardFn>>     mF12Hook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::ContextEnterFn>>          mCtxEnterHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::AddAllAgentHostsFn>>      mAddAllHostsHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::AddObserverFn>>           mAddObserverHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetGetTargetsFn>>      mGetTargetsHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSetDiscoverFn>>     mSetDiscoverHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSessionDetachFn>>   mTargetSessDetachHook;
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::TargetSessionDtorFn>>     mTargetSessDtorHook;
-#if NDT_ABI_ITANIUM
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::CreateChildSessionFn>> mChildSessionHook;
-#else
-    std::unique_ptr<Memory::Hook::InlineHandle<sym::InnerAttachClientFn>> mInnerAttachHook;
-#endif
-
     struct RemoteServerState;
     std::unique_ptr<RemoteServerState> mRemoteServer;
     bool                               mRemoteServerWanted{};
@@ -334,8 +372,55 @@ private:
     };
     std::vector<Injected> mInjected;
 
-    std::vector<void*> mHostChannels;
-    std::vector<void*> mCdpClients;
+    std::vector<std::unique_ptr<HostChannel>> mHostChannels;
+    std::vector<std::unique_ptr<CdpClient>>   mCdpClients;
+
+    using UvLoopFn       = void*();
+    using UvSizeFn       = std::size_t(int);
+    using UvTimerCb      = void(void*);
+    using UvTimerInitFn  = int(void*, void*);
+    using UvTimerStartFn = int(void*, UvTimerCb*, std::uint64_t, std::uint64_t);
+    using UvTimerStopFn  = int(void*);
+    using UvCloseCb      = void(void*);
+    using UvCloseFn      = void(void*, UvCloseCb*);
+    using UvIsClosingFn  = int(const void*);
+
+    UvLoopFn*       mUvDefaultLoop{};
+    UvSizeFn*       mUvHandleSize{};
+    UvTimerInitFn*  mUvTimerInit{};
+    UvTimerStartFn* mUvTimerStart{};
+    UvTimerStopFn*  mUvTimerStop{};
+    UvCloseFn*      mUvClose{};
+    UvIsClosingFn*  mUvIsClosing{};
+    std::size_t     mUvTimerBytes{256};
+    void*           mBrowserUvLoop{};
+
+    // Hooks and patches are declared last so C++ reverse destruction removes all hooks
+    // before any state containers or libuv/Mojo fields are torn down.
+    Memory::Hook::InlineHandle<sym::AttachClientFn>          mHook;
+    Memory::Hook::InlineHandle<sym::AttachToAgentFn>         mAttachHook;
+    Memory::Hook::InlineHandle<sym::ForceDetachAllFn>        mDrainHook;
+    Memory::Hook::InlineHandle<sym::ForceDetachAllFn>        mDrainVirtualHook;
+    Memory::Hook::InlineHandle<sym::SetRendererInternalFn>   mSetRendererHook;
+    Memory::Hook::InlineHandle<sym::FhImplDispatchFn>        mFhImplDispatchHook;
+    Memory::Hook::InlineHandle<sym::DebuggerDetachFn>        mDetachHook;
+    Memory::PatchHandle                                      mAutoAttachPatch;
+    Memory::Hook::InlineHandle<sym::ReadyToCommitFn>         mReadyToCommitHook;
+    Memory::Hook::InlineHandle<sym::IswcCloseDevToolsOrchFn> mCloseDevToolsHook;
+    Memory::Hook::InlineHandle<sym::BundledStartDataReqFn>   mBundledHook;
+    Memory::Hook::InlineHandle<sym::PreHandleKeyboardFn>     mF12Hook;
+    Memory::Hook::InlineHandle<sym::ContextEnterFn>          mCtxEnterHook;
+    Memory::Hook::InlineHandle<sym::AddAllAgentHostsFn>      mAddAllHostsHook;
+    Memory::Hook::InlineHandle<sym::AddObserverFn>           mAddObserverHook;
+    Memory::Hook::InlineHandle<sym::TargetGetTargetsFn>      mGetTargetsHook;
+    Memory::Hook::InlineHandle<sym::TargetSetDiscoverFn>     mSetDiscoverHook;
+    Memory::Hook::InlineHandle<sym::TargetSessionDetachFn>   mTargetSessDetachHook;
+    Memory::Hook::InlineHandle<sym::TargetSessionDtorFn>     mTargetSessDtorHook;
+#if NDT_ABI_ITANIUM
+    Memory::Hook::InlineHandle<sym::CreateChildSessionFn> mChildSessionHook;
+#else
+    Memory::Hook::InlineHandle<sym::InnerAttachClientFn> mInnerAttachHook;
+#endif
 };
 
 } // namespace ndt

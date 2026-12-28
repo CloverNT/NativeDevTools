@@ -6,22 +6,18 @@ namespace ndt {
 
 using namespace sym;
 
-namespace {
-
-    void virtualDelete(void* obj) {
-        if (!obj)
-            return;
-        void** vt = *reinterpret_cast<void***>(obj);
-        if (!vt)
-            return;
+void NativeDevTools::virtualDelete(void* obj) {
+    if (!obj)
+        return;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (!vt)
+        return;
 #if NDT_ABI_ITANIUM
-        reinterpret_cast<void (*)(void*)>(vt[1])(obj);
+    reinterpret_cast<void (*)(void*)>(vt[1])(obj);
 #else
-        reinterpret_cast<void (*)(void*, int)>(vt[0])(obj, 1);
+    reinterpret_cast<void (*)(void*, int)>(vt[0])(obj, 1);
 #endif
-    }
-
-} // namespace
+}
 
 void NativeDevTools::releaseSieh(void** handle) {
     if (mSiehDtor && handle && *handle)
@@ -74,14 +70,26 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     const auto cbInfo   = reinterpret_cast<void*>(mCbInfo);
     const auto cbName   = reinterpret_cast<void*>(mCbName);
 
-    void *hHostPass = nullptr, *hHostBind = nullptr;
-    mSiehCtor(&hHostPass);
-    mSiehCtor(&hHostBind);
-    mCreatePair(&hHostPass, &hHostBind);
+    std::uint64_t pipe0 = 0, pipe1 = 0;
+    if (mMojoCreatePipe(nullptr, &pipe0, &pipe1) != 0)
+        return;
+
     void* vHost = mNew(8);
+    void* vSess = mNew(8);
+    if (!vHost || !vSess) {
+        if (vHost && mDelete)
+            mDelete(vHost, 8);
+        if (vSess && mDelete)
+            mDelete(vSess, 8);
+        return;
+    }
+
+    ScopedSieh hHostPass(this);
+    ScopedSieh hHostBind(this);
+    mCreatePair(hHostPass.slot(), hHostBind.slot());
     mPassThroughCtor(vHost); // RequestValidator(PassThroughFilter)
     mHostBind(session + kRecvEcOff,
-              &hHostBind,
+              hHostBind.slot(),
               session + kRecvStubOff,
               &vHost,
               SpanArg{nullptr, 0}, // sync-method ordinals (none)
@@ -90,31 +98,22 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
               nameHost,
               cbInfo,
               cbName);
-    struct {
-        void*         handle;
-        std::uint32_t version;
-        std::uint32_t pad;
-    } hostPending{hHostPass, 0, 0};
+    hHostBind.reset();
 
-    void *hSessPass = nullptr, *hSessBind = nullptr;
-    mSiehCtor(&hSessPass);
-    mSiehCtor(&hSessBind);
-    mCreatePair(&hSessPass, &hSessBind);
-    void* vSess = mNew(8);
+    ScopedSieh hSessPass(this);
+    ScopedSieh hSessBind(this);
+    mCreatePair(hSessPass.slot(), hSessBind.slot());
     mPassThroughCtor(vSess);
-    releaseSieh(&hHostBind);
-    mSessBind(session + kSessEcOff, &hSessBind, 0u, &vSess, nullptr, nameSess, cbInfo, cbName);
-    releaseSieh(&hSessBind);
+    mSessBind(session + kSessEcOff, hSessBind.slot(), 0u, &vSess, nullptr, nameSess, cbInfo, cbName);
+    hSessBind.reset();
     void* sessEc = rd(session + kSessEcOff);
     if (sessEc) {
-        void* sessProxy = mNew(16);
-        mProxyCtor(sessProxy, sessEc);
-        *reinterpret_cast<void**>(session + kSessProxyOff) = sessProxy;
+        if (void* sessProxy = mNew(16)) {
+            mProxyCtor(sessProxy, sessEc);
+            *reinterpret_cast<void**>(session + kSessProxyOff) = sessProxy;
+        }
     }
 
-    std::uint64_t pipe0 = 0, pipe1 = 0;
-    if (mMojoCreatePipe(nullptr, &pipe0, &pipe1) != 0)
-        return;
     if (!rd(session + kIoBaseOff)) {
         if (!rd(session + kIoBaseOff + 16)) {
             std::uint64_t ioRemoteState[2] = {pipe0, 0};
@@ -125,11 +124,16 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
     }
     std::uint64_t ioHolder[4] = {pipe1, 0, 0, 0};
 
-    void* sessArg  = hSessPass;
-    void* statePtr = nullptr;
+    struct {
+        void*         handle;
+        std::uint32_t version;
+        std::uint32_t pad;
+    } hostPending{hHostPass.release(), 0, 0};
+    auto  releaseHostPending = makeScopeExit([&] { releaseSieh(&hostPending.handle); });
+    void* statePtr           = nullptr;
     mAttachSend(agent,
                 &hostPending,
-                &sessArg,
+                hSessPass.slot(),
                 ioHolder,
                 &statePtr,
                 session + kScriptToEvalOff,
@@ -137,8 +141,6 @@ void NativeDevTools::buildRendererChannel(char* session, void* agent, char force
                 1,
                 session + kSessionIdOff,
                 0);
-    releaseSieh(&hostPending.handle);
-    releaseSieh(&sessArg);
 
     session[kSuspendFlagOff] = 0; // suspended_sending_messages_to_agent_ = false
     logDebug("[channel] renderer channel attached: session={} agent={} force_io={}",

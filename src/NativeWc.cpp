@@ -44,14 +44,7 @@ void* NativeDevTools::createDevToolsWc(void* pageWc, void* pageIswc, const std::
         alignas(16) unsigned char hs[32]  = {};
         void*                     v8ctx   = nullptr;
         if (isolate && enterNodeContext(isolate, hs, v8ctx)) {
-            struct CtxGuard {
-                NativeDevTools* s;
-                void*           c;
-                void*           h;
-                ~CtxGuard() {
-                    s->exitNodeContext(c, h);
-                }
-            } guard{this, v8ctx, hs};
+            auto ctxGuard = makeScopeExit([&] { exitNodeContext(v8ctx, hs); });
 #if NDT_ABI_ITANIUM
             (void) mFromOrCreate(isolate, newWc); // gin::Handle comes back in RAX:RDX (unused)
 #else
@@ -67,10 +60,12 @@ void* NativeDevTools::createDevToolsWc(void* pageWc, void* pageIswc, const std::
     alignas(16) std::uint8_t gurl[0x200];
     std::memset(gurl, 0, sizeof(gurl));
     mGurlCtor(gurl, SpanArg{url.data(), url.size()}); // std::string_view by value
+    auto freeGurl = makeScopeExit([&] { freeGurlStorage(gurl); });
 
     alignas(16) std::uint8_t lp[0x400];
     std::memset(lp, 0, sizeof(lp));
     mLoadUrlParams(lp, gurl);
+    auto freeLp = makeScopeExit([&] { freeGurlStorage(lp); });
 
     void* navctrl = static_cast<char*>(newWc) + kNavControllerOff;
 #if NDT_ABI_ITANIUM
@@ -90,8 +85,8 @@ void NativeDevTools::createAndDockDevTools(int pageId) {
         return;
     }
     if (mCtxEnterHook && mNodeEnv.load(std::memory_order_relaxed)) {
-        (void) mCtxEnterHook->remove();
-        mCtxEnterHook.reset();
+        (void) mCtxEnterHook.remove();
+        mCtxEnterHook = {};
         logInfo("[dock] Context::Enter capture hook removed (env captured)");
     }
     void* const pageApi = mFromId(reinterpret_cast<void*>(mWebContentsTable), pageId);

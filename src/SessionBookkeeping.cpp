@@ -33,9 +33,9 @@ namespace {
     };
 
     struct EnumObserver {
-        const void*         vtable;
-        NativeDevTools*     self;
-        std::vector<void*>* out;
+        const void*                vtable;
+        NativeDevTools*            self;
+        std::vector<AgentHostRef>* out;
     };
 
     thread_local bool gInInternalEnum = false;
@@ -154,10 +154,10 @@ std::uint64_t NativeDevTools::restoreAttach(void* agentHost, void* client) {
         return 0;
     }
     mCtor(session, client, mode);
-    if (!attachSessionCommon(agentHost, session, false)) {
-        destroySession(session);
+    auto sessGuard = makeScopeExit([&] { destroySession(session); });
+    if (!attachSessionCommon(agentHost, session, false))
         return 0;
-    }
+    sessGuard.dismiss();
     return 1;
 }
 
@@ -228,7 +228,9 @@ void NativeDevTools::pushSession(char* ah, void* session) {
         const std::size_t oldBytes = static_cast<std::size_t>(end - begin);
         const std::size_t cnt      = oldBytes / 8;
         const std::size_t newCnt   = cnt ? cnt * 2 : 1;
-        char*             nb       = static_cast<char*>(mNew(newCnt * 8));
+        char* nb = static_cast<char*>(mNew(newCnt * 8));
+        if (!nb)
+            return;
         std::memcpy(nb, begin, oldBytes);
         if (begin)
             mDelete(begin, static_cast<std::size_t>(cap - begin));
@@ -275,7 +277,9 @@ void NativeDevTools::emplaceByClient(char* ah, void* client, void* session) {
         const std::size_t pre      = static_cast<std::size_t>(pos - begin);
         const std::size_t cnt      = oldBytes / 16;
         const std::size_t newCnt   = cnt ? cnt * 2 : 1;
-        char*             nb       = static_cast<char*>(mNew(newCnt * 16));
+        char* nb = static_cast<char*>(mNew(newCnt * 16));
+        if (!nb)
+            return;
         std::memcpy(nb, begin, pre);
         *reinterpret_cast<std::uint64_t*>(nb + pre)     = key;
         *reinterpret_cast<std::uint64_t*>(nb + pre + 8) = reinterpret_cast<std::uint64_t>(session);
@@ -398,45 +402,47 @@ void NativeDevTools::forceDetachAllSessions(void* agentHost) {
     }
 }
 
-void* NativeDevTools::createBrowserAgentHost() {
+AgentHostRef NativeDevTools::createBrowserAgentHost() {
     if (!mCreateForBrowser)
-        return nullptr;
+        return {};
     alignas(8) void* socketCb = nullptr;
 #if NDT_ABI_ITANIUM
-    return mCreateForBrowser(nullptr, &socketCb);
+    return AgentHostRef::adopt(this, mCreateForBrowser(nullptr, &socketCb));
 #else
     void* out = nullptr;
     mCreateForBrowser(&out, nullptr, &socketCb);
-    return out;
+    return AgentHostRef::adopt(this, out);
 #endif
 }
 
-void* NativeDevTools::getAgentHostForId(std::string_view id) {
+AgentHostRef NativeDevTools::getAgentHostForId(std::string_view id) {
     if (!mGetForId || id.empty())
-        return nullptr;
+        return {};
     const std::string idStr(id);
 #if NDT_ABI_ITANIUM
-    return mGetForId(&idStr);
+    return AgentHostRef::adopt(this, mGetForId(&idStr));
 #else
     void* out = nullptr;
     mGetForId(&out, &idStr);
-    return out;
+    return AgentHostRef::adopt(this, out);
 #endif
 }
 
 void NativeDevTools::materializeAllAgentHosts() {
     if (mAddAllAgentHosts && mDelete) {
         void* list[3] = {nullptr, nullptr, nullptr};
+        auto  freeBuf = makeScopeExit([&] {
+            auto** begin = static_cast<void**>(list[0]);
+            auto** end   = static_cast<void**>(list[1]);
+            auto** cap   = static_cast<void**>(list[2]);
+            if (begin) {
+                for (void** p = begin; p < end; ++p)
+                    if (*p)
+                        releaseAgentHost(*p); // balance +1 ref from AddAllAgentHosts
+                mDelete(begin, static_cast<std::uint64_t>((cap - begin) * sizeof(void*)));
+            }
+        });
         mAddAllAgentHosts(list);
-        auto** begin = static_cast<void**>(list[0]);
-        auto** end   = static_cast<void**>(list[1]);
-        auto** cap   = static_cast<void**>(list[2]);
-        if (begin) {
-            for (void** p = begin; p < end; ++p)
-                if (*p)
-                    releaseAgentHost(*p);
-            mDelete(begin, static_cast<std::uint64_t>((cap - begin) * sizeof(void*)));
-        }
     }
 }
 
@@ -444,29 +450,40 @@ void NativeDevTools::sEnumObserverCreated(void* observer, void* agentHost) {
     auto* obs = static_cast<EnumObserver*>(observer);
     if (!obs || !obs->self || !obs->out || !agentHost)
         return;
-    obs->self->addRefAgentHost(agentHost);
-    obs->out->push_back(agentHost);
+    obs->out->push_back(AgentHostRef::retain(obs->self, agentHost));
 }
 
-std::vector<void*> NativeDevTools::enumerateAllAgentHosts() {
+std::vector<AgentHostRef> NativeDevTools::enumerateAllAgentHosts() {
     materializeAllAgentHosts();
-    std::vector<void*> hosts;
+    std::vector<AgentHostRef> hosts;
     if (mAddObserver && mRemoveObserver) {
         EnumObserver obs{gEnumObserverVtable, this, &hosts};
         const bool   prev = gInInternalEnum;
         gInInternalEnum   = true;
+        auto restoreFlag  = makeScopeExit([&] { gInInternalEnum = prev; });
         mAddObserver(&obs);
         mRemoveObserver(&obs);
-        gInInternalEnum = prev;
     } else if (mAddAllAgentHosts && mDelete) {
         void* list[3] = {nullptr, nullptr, nullptr};
+        auto  freeBuf = makeScopeExit([&] {
+            auto** begin = static_cast<void**>(list[0]);
+            auto** end   = static_cast<void**>(list[1]);
+            auto** cap   = static_cast<void**>(list[2]);
+            if (begin) {
+                for (void** p = begin; p < end; ++p)
+                    if (*p)
+                        releaseAgentHost(*p);
+                mDelete(begin, static_cast<std::uint64_t>((cap - begin) * sizeof(void*)));
+            }
+        });
         mAddAllAgentHosts(list);
         auto** begin = static_cast<void**>(list[0]);
         auto** end   = static_cast<void**>(list[1]);
-        auto** cap   = static_cast<void**>(list[2]);
         if (begin) {
-            hosts.assign(begin, end);
-            mDelete(begin, static_cast<std::uint64_t>((cap - begin) * sizeof(void*)));
+            hosts.reserve(static_cast<std::size_t>(end - begin));
+            for (void** p = begin; p < end; ++p)
+                if (void* raw = std::exchange(*p, nullptr))
+                    hosts.push_back(AgentHostRef::adopt(this, raw));
         }
     }
     return hosts;
@@ -494,6 +511,14 @@ std::string NativeDevTools::agentHostString(void* host, std::size_t vtOff) {
     if (!vtbl)
         return {};
     alignas(16) std::uint8_t buf[32] = {};
+    auto                     freeBuf = makeScopeExit([&] {
+        if ((buf[0] & 1u) != 0 && mDelete) {
+            const std::uint64_t cap = rd<std::uint64_t>(buf) & ~std::uint64_t{1};
+            void*               ptr = rd(buf + 16);
+            if (ptr && cap)
+                mDelete(ptr, cap);
+        }
+    });
 #if NDT_ABI_ITANIUM
     using Fn = void*(void*, void*);
     reinterpret_cast<Fn*>(vtbl[vtOff / sizeof(void*)])(buf, host);
@@ -501,14 +526,26 @@ std::string NativeDevTools::agentHostString(void* host, std::size_t vtOff) {
     using Fn = void*(void*, void*);
     reinterpret_cast<Fn*>(vtbl[vtOff / sizeof(void*)])(host, buf);
 #endif
-    std::string res = readLibcxxString(buf);
-    if ((buf[0] & 1u) != 0 && mDelete) {
-        const std::uint64_t cap = rd<std::uint64_t>(buf) & ~std::uint64_t{1};
-        void*               ptr = rd(buf + 16);
-        if (ptr && cap)
-            mDelete(ptr, cap);
+    return readLibcxxString(buf);
+}
+
+void NativeDevTools::freeGurlStorage(void* gurlPtr) const {
+    if (!gurlPtr || !mDelete)
+        return;
+    auto* gurl            = static_cast<std::uint8_t*>(gurlPtr);
+    auto  freeGurlStrings = [&](std::uint8_t* g) {
+        if ((g[0] & 1u) != 0) {
+            const std::uint64_t cap = rd<std::uint64_t>(g) & ~std::uint64_t{1};
+            void*               ptr = rd(g + 16);
+            if (ptr && cap)
+                mDelete(ptr, cap);
+        }
+    };
+    if (auto* inner = static_cast<std::uint8_t*>(rd(gurl + 0x70))) {
+        freeGurlStrings(inner);
+        mDelete(inner, 0x78);
     }
-    return res;
+    freeGurlStrings(gurl);
 }
 
 std::string NativeDevTools::agentHostGurl(void* host, std::size_t vtOff) {
@@ -518,6 +555,7 @@ std::string NativeDevTools::agentHostGurl(void* host, std::size_t vtOff) {
     if (!vtbl)
         return {};
     alignas(16) std::uint8_t gurl[0x88] = {};
+    auto                     freeGurl   = makeScopeExit([&] { freeGurlStorage(gurl); });
 #if NDT_ABI_ITANIUM
     using Fn = void*(void*, void*);
     reinterpret_cast<Fn*>(vtbl[vtOff / sizeof(void*)])(gurl, host);
@@ -525,22 +563,7 @@ std::string NativeDevTools::agentHostGurl(void* host, std::size_t vtOff) {
     using Fn = void*(void*, void*);
     reinterpret_cast<Fn*>(vtbl[vtOff / sizeof(void*)])(host, gurl);
 #endif
-    std::string res             = readLibcxxString(gurl);
-    auto        freeGurlStrings = [&](std::uint8_t* g) {
-        if ((g[0] & 1u) != 0 && mDelete) {
-            const std::uint64_t cap = rd<std::uint64_t>(g) & ~std::uint64_t{1};
-            void*               ptr = rd(g + 16);
-            if (ptr && cap)
-                mDelete(ptr, cap);
-        }
-    };
-    if (auto* inner = static_cast<std::uint8_t*>(rd(gurl + 0x70))) {
-        freeGurlStrings(inner);
-        if (mDelete)
-            mDelete(inner, 0x78);
-    }
-    freeGurlStrings(gurl);
-    return res;
+    return readLibcxxString(gurl);
 }
 
 bool NativeDevTools::agentHostBool(void* host, std::size_t vtOff) {
@@ -605,11 +628,11 @@ void NativeDevTools::installChildSessionHooks() {
                         if (!session)
                             return nullptr;
                         mChildSessionCtor(session, client, sessionId, parent, mode);
+                        auto sessGuard = makeScopeExit([&] { destroySession(session); });
                         *reinterpret_cast<void**>(static_cast<char*>(session) + kSessionThrottleOff) = resumeClosure;
-                        if (!restoreInnerAttach(agentHost, session)) {
-                            destroySession(session);
+                        if (!restoreInnerAttach(agentHost, session))
                             return nullptr;
-                        }
+                        sessGuard.dismiss();
                         if (void** slot =
                                     mChildSessionMapIdx(static_cast<char*>(parent) + kChildSessionsMapOff, sessionId)) {
                             brpAssign(slot, session);
@@ -617,7 +640,7 @@ void NativeDevTools::installChildSessionHooks() {
                         return session;
                     });
             if (hook) {
-                mChildSessionHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+                mChildSessionHook = std::move(hook.value());
                 logInfo("hooked CreateAndAttachChildSession @ {:#x}", entry);
             } else {
                 logError("hook CreateAndAttachChildSession failed: {}", hook.error().message);
@@ -632,15 +655,15 @@ void NativeDevTools::installChildSessionHooks() {
                     void* session = sessionUptr ? *sessionUptr : nullptr;
                     if (!session)
                         return 0;
-                    *sessionUptr = nullptr;
-                    if (!restoreInnerAttach(agentHost, session)) {
-                        destroySession(session);
+                    *sessionUptr   = nullptr;
+                    auto sessGuard = makeScopeExit([&] { destroySession(session); });
+                    if (!restoreInnerAttach(agentHost, session))
                         return 0;
-                    }
+                    sessGuard.dismiss();
                     return 1;
                 });
         if (hook) {
-            mInnerAttachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mInnerAttachHook = std::move(hook.value());
             logInfo("hooked InnerAttachClient @ {:#x}", entry);
         } else {
             logError("hook InnerAttachClient failed: {}", hook.error().message);
@@ -656,14 +679,13 @@ void NativeDevTools::installChildSessionHooks() {
                                          ? rd(static_cast<char*>(targetSess) + kTargetSessionHostOff)
                                          : nullptr;
                     if (host) {
-                        addRefAgentHost(host);
+                        auto guard = AgentHostRef::retain(this, host);
                         detachClientCleanup(host, targetSess);
-                        releaseAgentHost(host);
                     }
                     original(targetSess, hostClosed);
                 });
         if (hook) {
-            mTargetSessDetachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mTargetSessDetachHook = std::move(hook.value());
             logInfo("hooked TargetHandler::Session::Detach @ {:#x}", detEntry);
         } else {
             logError("hook TargetHandler::Session::Detach failed: {}", hook.error().message);
@@ -676,14 +698,13 @@ void NativeDevTools::installChildSessionHooks() {
                 [this](auto& original, void* targetSess) -> void {
                     void* host = targetSess ? rd(static_cast<char*>(targetSess) + kTargetSessionHostOff) : nullptr;
                     if (host) {
-                        addRefAgentHost(host);
+                        auto guard = AgentHostRef::retain(this, host);
                         detachClientCleanup(host, targetSess);
-                        releaseAgentHost(host);
                     }
                     original(targetSess);
                 });
         if (hook) {
-            mTargetSessDtorHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mTargetSessDtorHook = std::move(hook.value());
             logInfo("hooked TargetHandler::Session::~Session @ {:#x}", dtorEntry);
         } else {
             logError("hook TargetHandler::Session::~Session failed: {}", hook.error().message);
@@ -742,7 +763,7 @@ void NativeDevTools::installDiscoveryHooks() {
                     vec[1] = end;
                 });
         if (hook) {
-            mAddAllHostsHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mAddAllHostsHook = std::move(hook.value());
             logInfo("hooked RFDAH::AddAllAgentHosts (+WCDAH tab hosts) @ {:#x}", entry);
         } else {
             logError("hook RFDAH::AddAllAgentHosts failed: {}", hook.error().message);
@@ -759,7 +780,7 @@ void NativeDevTools::installDiscoveryHooks() {
                     original(observer);
                 });
         if (hook) {
-            mAddObserverHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mAddObserverHook = std::move(hook.value());
             logInfo("hooked DevToolsAgentHost::AddObserver @ {:#x}", entry);
         } else {
             logError("hook AddObserver failed: {}", hook.error().message);
@@ -788,44 +809,52 @@ void NativeDevTools::installDiscoveryHooks() {
                         if (!activeFilter)
                             activeFilter = ensureDefaultTargetFilter();
 
-                        std::vector<void*> infos;
-                        for (void* host: enumerateAllAgentHosts()) {
+                        // Evaluate filter before original() consumes *inFilterUptr, but defer
+                        // TargetInfo allocation until after original() so nothing is wasted or leaked.
+                        std::vector<AgentHostRef> matchedHosts;
+                        for (auto& host: enumerateAllAgentHosts()) {
                             bool matched = true;
                             if (activeFilter) {
 #if NDT_ABI_ITANIUM
                                 if (mTargetFilterMatchType) {
-                                    const std::string t = agentHostString(host, kAhGetTypeVtOff);
+                                    const std::string t = agentHostString(host.get(), kAhGetTypeVtOff);
                                     matched             = mTargetFilterMatchType(activeFilter, t.data(), t.size()) != 0;
                                 }
 #else
                                 if (mTargetFilterMatch)
-                                    matched = mTargetFilterMatch(activeFilter, host) != 0;
+                                    matched = mTargetFilterMatch(activeFilter, host.get()) != 0;
 #endif
                             }
-                            if (matched) {
-                                void* info = nullptr;
-                                mCreateTargetInfo(&info, host);
-                                if (info)
-                                    infos.push_back(info);
-                            }
-                            releaseAgentHost(host);
+                            if (matched)
+                                matchedHosts.push_back(std::move(host));
                         }
 
                         void* ret = original(a1, a2, inFilterUptr, outInfosUptr);
-                        if (*outInfosUptr && !infos.empty()) {
+                        if (*outInfosUptr && !matchedHosts.empty()) {
                             auto** vec = static_cast<void**>(*outInfosUptr);
                             if (!vec[0]) {
-                                auto* buf = static_cast<void**>(mNew(infos.size() * sizeof(void*)));
-                                std::memcpy(buf, infos.data(), infos.size() * sizeof(void*));
-                                vec[0] = buf;
-                                vec[1] = buf + infos.size();
-                                vec[2] = buf + infos.size();
+                                std::vector<void*> infos;
+                                infos.reserve(matchedHosts.size());
+                                for (const auto& host: matchedHosts) {
+                                    void* info = nullptr;
+                                    mCreateTargetInfo(&info, host.get());
+                                    if (info)
+                                        infos.push_back(info);
+                                }
+                                if (!infos.empty()) {
+                                    if (auto* buf = static_cast<void**>(mNew(infos.size() * sizeof(void*)))) {
+                                        std::memcpy(buf, infos.data(), infos.size() * sizeof(void*));
+                                        vec[0] = buf;
+                                        vec[1] = buf + infos.size();
+                                        vec[2] = buf + infos.size();
+                                    }
+                                }
                             }
                         }
                         return ret;
                     });
             if (hook) {
-                mGetTargetsHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+                mGetTargetsHook = std::move(hook.value());
                 logInfo("hooked TargetHandler::GetTargets @ {:#x}", entry);
             } else {
                 logError("hook TargetHandler::GetTargets failed: {}", hook.error().message);
@@ -846,25 +875,24 @@ void NativeDevTools::installDiscoveryHooks() {
                     void*      ret            = original(a1, a2, discover, inFilterUptr);
                     if (wasDiscovering && discover && th &&
                         rd(static_cast<char*>(th) + kTargetHandlerFilterOff) != nullptr) {
-                        for (void* host: enumerateAllAgentHosts()) {
+                        for (const auto& host: enumerateAllAgentHosts()) {
 #if NDT_ABI_ITANIUM
                             if (mTargetHostCreated)
-                                mTargetHostCreated(th, host);
+                                mTargetHostCreated(th, host.get());
 #else
                             void*  obs  = static_cast<char*>(th) + kTargetHandlerObserverOff;
                             void** vtbl = *reinterpret_cast<void***>(obs);
                             if (vtbl) {
                                 using CreatedFn = void(void*, void*);
-                                reinterpret_cast<CreatedFn*>(vtbl[2])(obs, host);
+                                reinterpret_cast<CreatedFn*>(vtbl[2])(obs, host.get());
                             }
 #endif
-                            releaseAgentHost(host);
                         }
                     }
                     return ret;
                 });
         if (hook) {
-            mSetDiscoverHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+            mSetDiscoverHook = std::move(hook.value());
             logInfo("hooked TargetHandler::SetDiscoverTargets @ {:#x}", entry);
         } else {
             logError("hook TargetHandler::SetDiscoverTargets failed: {}", hook.error().message);

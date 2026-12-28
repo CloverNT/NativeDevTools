@@ -695,16 +695,77 @@ struct NativeDevTools::RemoteServerState {
         bool                      closeAfter{};
     };
 
+    class UvTcpServerHandle {
+    public:
+        UvTcpServerHandle() noexcept = default;
+        ~UvTcpServerHandle() {
+            reset();
+        }
+        UvTcpServerHandle(const UvTcpServerHandle&)            = delete;
+        UvTcpServerHandle& operator=(const UvTcpServerHandle&) = delete;
+        UvTcpServerHandle(UvTcpServerHandle&& o) noexcept
+            : mUv(std::exchange(o.mUv, nullptr)), mHandle(std::exchange(o.mHandle, nullptr)) {}
+        UvTcpServerHandle& operator=(UvTcpServerHandle&& o) noexcept {
+            if (this != &o) {
+                reset();
+                mUv     = std::exchange(o.mUv, nullptr);
+                mHandle = std::exchange(o.mHandle, nullptr);
+            }
+            return *this;
+        }
+
+        bool init(const LibuvApi& uvApi, void* uvLoop, std::size_t bytes, void* userData) {
+            reset();
+            auto h = std::make_unique<std::uint8_t[]>(bytes);
+            setHandleData(h.get(), userData);
+            if (uvApi.tcpInit(uvLoop, h.get()) != 0)
+                return false;
+            mUv     = &uvApi;
+            mHandle = h.release();
+            return true;
+        }
+
+        void reset() {
+            auto* h = std::exchange(mHandle, nullptr);
+            auto* u = std::exchange(mUv, nullptr);
+            if (!h)
+                return;
+            setHandleData(h, nullptr);
+            if (u && u->close) {
+                if (!u->isClosing || !u->isClosing(h))
+                    u->close(h, &onUvCloseServer);
+                return;
+            }
+            std::unique_ptr<std::uint8_t[]> owned(h);
+        }
+
+        // Disarm without touching a torn-down uv_loop during CRT process-exit teardown.
+        void abandon() noexcept {
+            mUv     = nullptr;
+            mHandle = nullptr;
+        }
+
+        [[nodiscard]] void* get() const noexcept {
+            return mHandle;
+        }
+        explicit operator bool() const noexcept {
+            return mHandle != nullptr;
+        }
+
+    private:
+        const LibuvApi* mUv{};
+        std::uint8_t*   mHandle{};
+    };
+
     struct Conn {
         std::vector<std::uint8_t> tcpStorage;
         RemoteServerState*        srv{};
-        void*                     cdpClient{};
+        ExternalCdpClientRef      cdpClient;
         std::string               rxBuf;
         std::string               fragBuf;
         std::uint8_t              fragOpcode{};
         bool                      upgraded{};
         bool                      closing{};
-        int                       pendingWrites{};
 
         void* handle() {
             return tcpStorage.data();
@@ -716,7 +777,7 @@ struct NativeDevTools::RemoteServerState {
     void*                    loop{};
     std::size_t              tcpHandleBytes{512};
     std::size_t              writeReqBytes{256};
-    std::uint8_t*            serverHandlePtr{};
+    UvTcpServerHandle        serverHandle;
     bool                     listening{};
     bool                     enabled{true};
     int                      configuredPort{9222};
@@ -732,8 +793,8 @@ struct NativeDevTools::RemoteServerState {
     std::string        cachedProtocolJson;
     std::vector<Conn*> conns;
 
-    void* serverHandle() {
-        return serverHandlePtr;
+    ~RemoteServerState() {
+        shutdown();
     }
 
     static void setHandleData(void* h, void* p) {
@@ -744,44 +805,36 @@ struct NativeDevTools::RemoteServerState {
     }
 
     static void onUvCloseConn(void* handle) {
-        auto* conn = static_cast<Conn*>(getHandleData(handle));
+        std::unique_ptr<Conn> conn(static_cast<Conn*>(getHandleData(handle)));
         if (!conn)
             return;
         if (conn->srv)
-            std::erase(conn->srv->conns, conn);
-        delete conn;
+            std::erase(conn->srv->conns, conn.get());
     }
 
     static void onUvCloseServer(void* handle) {
-        delete[] static_cast<std::uint8_t*>(handle);
+        std::unique_ptr<std::uint8_t[]> owned(static_cast<std::uint8_t*>(handle));
     }
 
     void closeConn(Conn* conn, bool hostAlreadyClosed = false) {
         if (!conn || conn->closing)
             return;
         conn->closing = true;
-        if (conn->cdpClient) {
-            void* c         = conn->cdpClient;
-            conn->cdpClient = nullptr;
-            self->teardownExternalCdpClient(c, hostAlreadyClosed);
-        }
+        conn->cdpClient.reset(hostAlreadyClosed);
         uv.readStop(conn->handle());
         if (!uv.isClosing(conn->handle()))
             uv.close(conn->handle(), &onUvCloseConn);
     }
 
     static void onUvWriteDone(void* req, int /*status*/) {
-        auto* op = static_cast<WriteOp*>(getHandleData(req));
+        std::unique_ptr<WriteOp> op(static_cast<WriteOp*>(getHandleData(req)));
         if (!op)
             return;
         Conn*      conn        = op->conn;
         const bool shouldClose = op->closeAfter;
-        delete op;
-        if (conn) {
-            --conn->pendingWrites;
-            if (shouldClose && !conn->closing)
-                conn->srv->closeConn(conn);
-        }
+        op.reset();
+        if (conn && shouldClose && !conn->closing)
+            conn->srv->closeConn(conn);
     }
 
     void sendRaw(Conn* conn, std::string data, bool closeAfter = false) {
@@ -790,12 +843,12 @@ struct NativeDevTools::RemoteServerState {
                 closeConn(conn);
             return;
         }
-        auto* op = new WriteOp{};
+        auto op = std::make_unique<WriteOp>();
         op->reqStorage.assign(writeReqBytes, 0u);
         op->payload    = std::move(data);
         op->conn       = conn;
         op->closeAfter = closeAfter;
-        setHandleData(op->reqStorage.data(), op);
+        setHandleData(op->reqStorage.data(), op.get());
 
         UvBuf buf{};
         buf.base = op->payload.data();
@@ -804,12 +857,11 @@ struct NativeDevTools::RemoteServerState {
 #else
         buf.len = op->payload.size();
 #endif
-        ++conn->pendingWrites;
         if (uv.write(op->reqStorage.data(), conn->handle(), &buf, 1u, &onUvWriteDone) != 0) {
-            --conn->pendingWrites;
-            delete op;
             closeConn(conn);
+            return;
         }
+        op.release();
     }
 
     void sendHttp(Conn*            conn,
@@ -844,14 +896,11 @@ struct NativeDevTools::RemoteServerState {
         auto* conn = static_cast<Conn*>(user);
         if (!conn || conn->closing || !conn->srv)
             return;
+        // Release CDP client first so synchronous sendRaw failure cannot re-enter with hostAlreadyClosed=false.
+        conn->cdpClient.reset(true);
         // Close frame 1001 Going Away
         const char closePayload[2] = {0x03, static_cast<char>(0xE9)};
         conn->srv->sendRaw(conn, encodeWsFrame(0x08u, std::string_view(closePayload, 2)), true);
-        if (conn->cdpClient) {
-            void* c         = conn->cdpClient;
-            conn->cdpClient = nullptr;
-            conn->srv->self->teardownExternalCdpClient(c, true);
-        }
     }
 
     bool isHostHeaderAllowed(std::string_view hostHdr) const {
@@ -953,7 +1002,7 @@ struct NativeDevTools::RemoteServerState {
                 return;
             }
 
-            void* targetHost = nullptr;
+            AgentHostRef targetHost;
             if (rawPath == "/devtools/browser" || rawPath.starts_with("/devtools/browser/")) {
                 targetHost = self->createBrowserAgentHost();
             } else if (rawPath.starts_with("/devtools/")) {
@@ -970,8 +1019,9 @@ struct NativeDevTools::RemoteServerState {
                 return;
             }
 
-            conn->cdpClient = self->attachExternalCdpClient(targetHost, &onWsCdpMessage, &onWsTargetClosed, conn);
-            self->releaseAgentHost(targetHost);
+            conn->cdpClient =
+                    self->attachExternalCdpClient(targetHost.get(), &onWsCdpMessage, &onWsTargetClosed, conn);
+            targetHost.reset();
             if (!conn->cdpClient) {
                 sendHttp(conn,
                          500,
@@ -1023,7 +1073,8 @@ struct NativeDevTools::RemoteServerState {
         if (rawPath == "/json" || rawPath == "/json/" || rawPath == "/json/list" || rawPath == "/json/list/") {
             const bool     includeTabs = (rawQuery == "for_tab");
             nlohmann::json list        = nlohmann::json::array();
-            for (void* host: self->enumerateAllAgentHosts()) {
+            for (const auto& hostRef: self->enumerateAllAgentHosts()) {
+                void* const       host = hostRef.get();
                 const std::string type = self->agentHostString(host, kAhGetTypeVtOff);
                 const std::string url  = self->agentHostGurl(host, kAhGetUrlVtOff);
                 if (type != "browser" && (includeTabs || type != "tab") && !url.starts_with("devtools://")) {
@@ -1052,7 +1103,6 @@ struct NativeDevTools::RemoteServerState {
                         item["parentId"] = parentId;
                     list.push_back(std::move(item));
                 }
-                self->releaseAgentHost(host);
             }
             sendHttp(conn, 200, "OK", "application/json; charset=UTF-8", list.dump(2));
             return;
@@ -1091,7 +1141,8 @@ struct NativeDevTools::RemoteServerState {
                                "a{color:#1a73e8;text-decoration:none}a:hover{text-decoration:underline}"
                                ".url{color:#5f6368;font-size:12px}</style></head><body>"
                                "<h2>Inspectable pages</h2><ul>";
-            for (void* host: self->enumerateAllAgentHosts()) {
+            for (const auto& hostRef: self->enumerateAllAgentHosts()) {
+                void* const       host = hostRef.get();
                 const std::string type = self->agentHostString(host, kAhGetTypeVtOff);
                 const std::string url  = self->agentHostGurl(host, kAhGetUrlVtOff);
                 if (type != "browser" && type != "tab" && !url.starts_with("devtools://")) {
@@ -1104,7 +1155,6 @@ struct NativeDevTools::RemoteServerState {
                                         htmlEscape(title.empty() ? "(untitled)" : title),
                                         htmlEscape(url));
                 }
-                self->releaseAgentHost(host);
             }
             html += "</ul></body></html>";
             sendHttp(conn, 200, "OK", "text/html; charset=UTF-8", html);
@@ -1128,10 +1178,8 @@ struct NativeDevTools::RemoteServerState {
         if (rawPath.starts_with("/json/activate/")) {
             const auto id = rawPath.substr(std::string_view("/json/activate/").size());
             self->materializeAllAgentHosts();
-            if (void* host = self->getAgentHostForId(id)) {
-                const bool ok = self->agentHostBool(host, kAhActivateVtOff);
-                self->releaseAgentHost(host);
-                if (ok) {
+            if (auto host = self->getAgentHostForId(id)) {
+                if (self->agentHostBool(host.get(), kAhActivateVtOff)) {
                     sendHttp(conn, 200, "OK", "text/plain; charset=UTF-8", "Target activated");
                     return;
                 }
@@ -1143,10 +1191,8 @@ struct NativeDevTools::RemoteServerState {
         if (rawPath.starts_with("/json/close/")) {
             const auto id = rawPath.substr(std::string_view("/json/close/").size());
             self->materializeAllAgentHosts();
-            if (void* host = self->getAgentHostForId(id)) {
-                const bool ok = self->agentHostBool(host, kAhCloseVtOff);
-                self->releaseAgentHost(host);
-                if (ok) {
+            if (auto host = self->getAgentHostForId(id)) {
+                if (self->agentHostBool(host.get(), kAhCloseVtOff)) {
                     sendHttp(conn, 200, "OK", "text/plain; charset=UTF-8", "Target is closing");
                     return;
                 }
@@ -1219,7 +1265,7 @@ struct NativeDevTools::RemoteServerState {
             if (opcode == 0x01u || opcode == 0x02u) {
                 if (fin) {
                     if (conn->cdpClient && !frameData.empty())
-                        self->sendExternalCdp(conn->cdpClient, frameData.data(), frameData.size());
+                        conn->cdpClient.send(frameData);
                 } else {
                     conn->fragOpcode = opcode;
                     conn->fragBuf    = std::move(frameData);
@@ -1235,7 +1281,7 @@ struct NativeDevTools::RemoteServerState {
                     conn->fragBuf.clear();
                     conn->fragOpcode = 0;
                     if (conn->cdpClient && !complete.empty())
-                        self->sendExternalCdp(conn->cdpClient, complete.data(), complete.size());
+                        conn->cdpClient.send(complete);
                 }
             } else {
                 closeConn(conn);
@@ -1246,7 +1292,7 @@ struct NativeDevTools::RemoteServerState {
 
     static void onUvAlloc(void* /*handle*/, std::size_t suggested, UvBuf* buf) {
         const std::size_t sz = std::clamp<std::size_t>(suggested, 4096u, 65536u);
-        buf->base            = new char[sz];
+        buf->base            = std::make_unique_for_overwrite<char[]>(sz).release();
 #if defined(CloverNT_SYSTEM_WINDOWS)
         buf->len = static_cast<unsigned long>(sz);
 #else
@@ -1255,10 +1301,11 @@ struct NativeDevTools::RemoteServerState {
     }
 
     static void onUvRead(void* stream, std::ptrdiff_t nread, const UvBuf* buf) {
-        auto* conn = static_cast<Conn*>(getHandleData(stream));
-        if (nread > 0 && buf && buf->base && conn && !conn->closing) {
-            conn->rxBuf.append(buf->base, static_cast<std::size_t>(nread));
-            delete[] buf->base;
+        std::unique_ptr<char[]> readBuf(buf ? buf->base : nullptr);
+        auto*                   conn = static_cast<Conn*>(getHandleData(stream));
+        if (nread > 0 && readBuf && conn && !conn->closing) {
+            conn->rxBuf.append(readBuf.get(), static_cast<std::size_t>(nread));
+            readBuf.reset();
 
             if (!conn->upgraded) {
                 const auto hdrEnd = conn->rxBuf.find("\r\n\r\n");
@@ -1279,8 +1326,6 @@ struct NativeDevTools::RemoteServerState {
             return;
         }
 
-        if (buf && buf->base)
-            delete[] buf->base;
         if (nread < 0 && conn && !conn->closing)
             conn->srv->closeConn(conn);
     }
@@ -1289,47 +1334,67 @@ struct NativeDevTools::RemoteServerState {
         auto* srv = static_cast<RemoteServerState*>(getHandleData(server));
         if (!srv || status < 0)
             return;
-        auto* conn = new Conn{};
+        auto conn = std::make_unique<Conn>();
         conn->tcpStorage.assign(srv->tcpHandleBytes, 0u);
         conn->srv = srv;
-        setHandleData(conn->handle(), conn);
+        setHandleData(conn->handle(), conn.get());
 
-        if (srv->uv.tcpInit(srv->loop, conn->handle()) != 0) {
-            delete conn;
+        srv->conns.reserve(srv->conns.size() + 1u);
+        if (srv->uv.tcpInit(srv->loop, conn->handle()) != 0)
             return;
-        }
-        srv->conns.push_back(conn);
-        if (srv->uv.accept(server, conn->handle()) == 0) {
+        Conn* raw = conn.release();
+        srv->conns.push_back(raw);
+        if (srv->uv.accept(server, raw->handle()) == 0) {
             if (srv->uv.tcpNodelay)
-                srv->uv.tcpNodelay(conn->handle(), 1);
-            if (srv->uv.readStart(conn->handle(), &onUvAlloc, &onUvRead) == 0)
+                srv->uv.tcpNodelay(raw->handle(), 1);
+            if (srv->uv.readStart(raw->handle(), &onUvAlloc, &onUvRead) == 0)
                 return;
         }
-        srv->closeConn(conn);
+        srv->closeConn(raw);
     }
 
     void shutdown() {
         for (auto* conn: std::vector<Conn*>(conns)) {
             conn->srv = nullptr;
-            closeConn(conn);
+            closeConn(conn, true);
         }
         conns.clear();
-        if (serverHandlePtr) {
-            std::uint8_t* h = serverHandlePtr;
-            serverHandlePtr = nullptr;
-            listening       = false;
-            setHandleData(h, nullptr);
-            if (!uv.isClosing(h))
-                uv.close(h, &onUvCloseServer);
+        listening = false;
+        serverHandle.reset();
+    }
+
+    // Disarm all foreign libuv/CDP handles without dereferencing QQNT.dll state during CRT exit.
+    void abandon() noexcept {
+        for (auto* conn: conns) {
+            if (conn) {
+                conn->srv = nullptr;
+                conn->cdpClient.release();
+            }
         }
+        conns.clear();
+        listening = false;
+        serverHandle.abandon();
     }
 };
 
 NativeDevTools::NativeDevTools() = default;
 
 NativeDevTools::~NativeDevTools() {
+    // Never dereference foreign Chromium/Mojo/libuv pointers during CRT process-exit teardown.
     if (mRemoteServer)
-        mRemoteServer->shutdown();
+        mRemoteServer->abandon();
+    for (auto& c: mCdpClients) {
+        if (c) {
+            c->agentHost.release();
+            c->drainTimer.abandon();
+        }
+    }
+    for (auto& ch: mHostChannels) {
+        if (ch) {
+            ch->frontendEc.release();
+            ch->hostEc.release();
+        }
+    }
 }
 
 void NativeDevTools::startRemoteDebuggingServer() {
@@ -1351,8 +1416,8 @@ void NativeDevTools::startRemoteDebuggingServer() {
         return nullptr;
     };
     auto& uv          = mRemoteServer->uv;
-    uv.defaultLoop    = reinterpret_cast<UvDefaultLoopFn*>(ex("uv_default_loop"));
-    uv.handleSize     = reinterpret_cast<UvSizeFn*>(ex("uv_handle_size"));
+    uv.defaultLoop    = mUvDefaultLoop ? mUvDefaultLoop : reinterpret_cast<UvDefaultLoopFn*>(ex("uv_default_loop"));
+    uv.handleSize     = mUvHandleSize ? mUvHandleSize : reinterpret_cast<UvSizeFn*>(ex("uv_handle_size"));
     uv.reqSize        = reinterpret_cast<UvSizeFn*>(ex("uv_req_size"));
     uv.tcpInit        = reinterpret_cast<UvTcpInitFn*>(ex("uv_tcp_init"));
     uv.tcpNodelay     = reinterpret_cast<UvTcpNodelayFn*>(ex("uv_tcp_nodelay"));
@@ -1364,8 +1429,8 @@ void NativeDevTools::startRemoteDebuggingServer() {
     uv.readStart      = reinterpret_cast<UvReadStartFn*>(ex("uv_read_start"));
     uv.readStop       = reinterpret_cast<UvReadStopFn*>(ex("uv_read_stop"));
     uv.write          = reinterpret_cast<UvWriteFn*>(ex("uv_write"));
-    uv.close          = reinterpret_cast<UvCloseFn*>(ex("uv_close"));
-    uv.isClosing      = reinterpret_cast<UvIsClosingFn*>(ex("uv_is_closing"));
+    uv.close          = mUvClose ? mUvClose : reinterpret_cast<UvCloseFn*>(ex("uv_close"));
+    uv.isClosing      = mUvIsClosing ? mUvIsClosing : reinterpret_cast<UvIsClosingFn*>(ex("uv_is_closing"));
 
     if (!uv.complete()) {
         logWarn("[mcp] exported libuv symbols incomplete — remote debugging server disabled");
@@ -1416,8 +1481,8 @@ void NativeDevTools::startRemoteDebuggingServer() {
         char*       buf = nullptr;
         std::size_t len = 0;
         if (_dupenv_s(&buf, &len, "CLOVERNT_CDP_PORT") == 0 && buf) {
-            envVal.assign(buf);
-            std::free(buf);
+            std::unique_ptr<char, decltype(&std::free)> envGuard(buf, &std::free);
+            envVal.assign(envGuard.get());
         }
 #else
         if (const char* envPort = std::getenv("CLOVERNT_CDP_PORT"))
@@ -1462,11 +1527,13 @@ void NativeDevTools::tryStartRemoteDebuggingOnLoop(void* isolate) {
     }
     mRemoteServerWanted = false;
     mRemoteServer->loop = loop;
+    if (!mBrowserUvLoop)
+        mBrowserUvLoop = loop;
 
     // Probe native BrowserDevToolsAgentHost + Browser.getVersion for 100% authentic runtime metadata
-    if (void* probe = createBrowserAgentHost()) {
-        mRemoteServer->browserGuid = agentHostString(probe, kAhGetIdVtOff);
-        const std::string title    = agentHostString(probe, kAhGetTitleVtOff);
+    if (auto probe = createBrowserAgentHost()) {
+        mRemoteServer->browserGuid = agentHostString(probe.get(), kAhGetIdVtOff);
+        const std::string title    = agentHostString(probe.get(), kAhGetTitleVtOff);
         if (!title.empty())
             mRemoteServer->browserProduct = title;
 
@@ -1474,10 +1541,9 @@ void NativeDevTools::tryStartRemoteDebuggingOnLoop(void* isolate) {
         auto        onProbeMsg = [](void* user, const char* data, std::size_t size) {
             static_cast<std::string*>(user)->assign(data, size);
         };
-        if (void* probeClient = attachExternalCdpClient(probe, +onProbeMsg, nullptr, &verReply)) {
+        if (auto probeClient = attachExternalCdpClient(probe.get(), +onProbeMsg, nullptr, &verReply)) {
             constexpr std::string_view kReq = R"({"id":1,"method":"Browser.getVersion"})";
-            sendExternalCdp(probeClient, kReq.data(), kReq.size());
-            teardownExternalCdpClient(probeClient);
+            probeClient.send(kReq);
         }
         if (!verReply.empty()) {
             const auto vj = nlohmann::json::parse(verReply, nullptr, false);
@@ -1497,31 +1563,26 @@ void NativeDevTools::tryStartRemoteDebuggingOnLoop(void* isolate) {
                 }
             }
         }
-        releaseAgentHost(probe);
     }
     if (mRemoteServer->browserGuid.empty())
         mRemoteServer->browserGuid = randomUuid();
 
     auto tryBindAndListen = [&](int port) -> bool {
-        auto* h = new std::uint8_t[mRemoteServer->tcpHandleBytes]();
-        RemoteServerState::setHandleData(h, mRemoteServer.get());
-        if (mRemoteServer->uv.tcpInit(loop, h) != 0) {
-            delete[] h;
+        RemoteServerState::UvTcpServerHandle h;
+        if (!h.init(mRemoteServer->uv, loop, mRemoteServer->tcpHandleBytes, mRemoteServer.get()))
             return false;
-        }
 
         alignas(8) std::uint8_t addr[32] = {};
-        if (mRemoteServer->uv.ip4Addr("127.0.0.1", port, addr) != 0 || mRemoteServer->uv.tcpBind(h, addr, 0u) != 0 ||
-            mRemoteServer->uv.listen(h, 128, &RemoteServerState::onUvConnection) != 0) {
-            RemoteServerState::setHandleData(h, nullptr);
-            mRemoteServer->uv.close(h, &RemoteServerState::onUvCloseServer);
+        if (mRemoteServer->uv.ip4Addr("127.0.0.1", port, addr) != 0 ||
+            mRemoteServer->uv.tcpBind(h.get(), addr, 0u) != 0 ||
+            mRemoteServer->uv.listen(h.get(), 128, &RemoteServerState::onUvConnection) != 0) {
             return false;
         }
 
-        mRemoteServer->serverHandlePtr       = h;
+        mRemoteServer->serverHandle          = std::move(h);
         alignas(8) std::uint8_t sockName[32] = {};
         int                     nameLen      = sizeof(sockName);
-        if (mRemoteServer->uv.tcpGetsockname(h, sockName, &nameLen) == 0)
+        if (mRemoteServer->uv.tcpGetsockname(mRemoteServer->serverHandle.get(), sockName, &nameLen) == 0)
             mRemoteServer->boundPort = (static_cast<int>(sockName[2]) << 8) | static_cast<int>(sockName[3]);
         else
             mRemoteServer->boundPort = port;

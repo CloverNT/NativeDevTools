@@ -252,12 +252,219 @@ bool NativeDevTools::load() {
     if (!mAttachSessionFull)
         installAutoAttachWiringFix(); // legacy fallback only when RFDAH::AttachSession is unavailable
     installReadyToCommitHook();       // rebuild DevToolsFrontendHost::Create
+    resolveUvTimerApi();              // libuv timer helpers for async session drain & safe endpoint teardown
     installCloseDevToolsHook();       // close funnel, CDP teardown before native teardown
     installBundledDataSourceHook();   // devtools:// bundled resource supply
     installF12Hook();                 // F12 toggle devtools
     installAttachClientHook();
     startRemoteDebuggingServer(); // native-backed CDP / MCP remote debugging server
     return true;
+}
+
+void NativeDevTools::resolveUvTimerApi() {
+    const auto mod = Memory::FindModule(sym::kModule);
+    if (!mod)
+        return;
+    auto ex = [&](const char* name) -> void* {
+        if (const auto a = mod->findExport(name))
+            return reinterpret_cast<void*>(*a);
+        return nullptr;
+    };
+    mUvDefaultLoop = reinterpret_cast<UvLoopFn*>(ex("uv_default_loop"));
+    mUvHandleSize  = reinterpret_cast<UvSizeFn*>(ex("uv_handle_size"));
+    mUvTimerInit   = reinterpret_cast<UvTimerInitFn*>(ex("uv_timer_init"));
+    mUvTimerStart  = reinterpret_cast<UvTimerStartFn*>(ex("uv_timer_start"));
+    mUvTimerStop   = reinterpret_cast<UvTimerStopFn*>(ex("uv_timer_stop"));
+    mUvClose       = reinterpret_cast<UvCloseFn*>(ex("uv_close"));
+    mUvIsClosing   = reinterpret_cast<UvIsClosingFn*>(ex("uv_is_closing"));
+    if (mUvHandleSize) {
+        constexpr int kUvTimerHandleType = 13;
+        mUvTimerBytes                    = std::max<std::size_t>(256u, mUvHandleSize(kUvTimerHandleType));
+    }
+}
+
+void* NativeDevTools::browserUvLoop() {
+    if (mBrowserUvLoop)
+        return mBrowserUvLoop;
+    if (mIsolateGetCurrent && mGetEventLoop) {
+        if (void* iso = mIsolateGetCurrent()) {
+            if (void* loop = mGetEventLoop(iso)) {
+                mBrowserUvLoop = loop;
+                return loop;
+            }
+        }
+    }
+    return mUvDefaultLoop ? mUvDefaultLoop() : nullptr;
+}
+
+AgentHostRef AgentHostRef::retain(NativeDevTools* self, void* host) {
+    if (self && host)
+        self->addRefAgentHost(host);
+    return AgentHostRef(self, host);
+}
+
+void AgentHostRef::reset() {
+    if (void* h = std::exchange(mHost, nullptr)) {
+        if (auto* s = std::exchange(mSelf, nullptr))
+            s->releaseAgentHost(h);
+    } else {
+        mSelf = nullptr;
+    }
+}
+
+void VirtualDeleter::operator()(void* ptr) const noexcept {
+    if (ptr)
+        NativeDevTools::virtualDelete(ptr);
+}
+
+void DeferredVirtualPtr::reset() {
+    void*           prev     = std::exchange(mPtr, nullptr);
+    NativeDevTools* prevSelf = std::exchange(mSelf, nullptr);
+    if (prev) {
+        if (prevSelf)
+            prevSelf->deferVirtualDelete(prev);
+        else
+            NativeDevTools::virtualDelete(prev);
+    }
+}
+
+void DeferredVirtualPtr::reset(NativeDevTools& self, void* next) {
+    if (next == mPtr) {
+        mSelf = next ? &self : nullptr;
+        return;
+    }
+    void*           prev     = std::exchange(mPtr, next);
+    NativeDevTools* prevSelf = std::exchange(mSelf, next ? &self : nullptr);
+    if (prev) {
+        if (prevSelf)
+            prevSelf->deferVirtualDelete(prev);
+        else
+            NativeDevTools::virtualDelete(prev);
+    }
+}
+
+ScopedSieh::ScopedSieh(NativeDevTools* self, bool callCtor) : mSelf(self) {
+    if (callCtor && mSelf && mSelf->mSiehCtor)
+        mSelf->mSiehCtor(&mHandle);
+}
+
+void ScopedSieh::reset() {
+    if (mSelf && mHandle)
+        mSelf->releaseSieh(&mHandle);
+    mHandle = nullptr;
+}
+
+bool UvTimer::start(NativeDevTools* self, void* loop, std::uint64_t timeoutMs, Callback* cb, void* user) {
+    reset();
+    if (!self || !loop || !self->mUvTimerInit || !self->mUvTimerStart || !self->mUvTimerStop || !self->mUvClose ||
+        !self->mUvIsClosing) {
+        return false;
+    }
+    auto handle                             = std::make_unique<std::uint8_t[]>(self->mUvTimerBytes);
+    *reinterpret_cast<void**>(handle.get()) = user;
+    if (self->mUvTimerInit(loop, handle.get()) != 0)
+        return false;
+    if (self->mUvTimerStart(handle.get(), cb, timeoutMs, 0u) != 0) {
+        *reinterpret_cast<void**>(handle.get()) = nullptr;
+        auto* raw                               = handle.release();
+        if (!self->mUvIsClosing(raw))
+            self->mUvClose(raw, &UvTimer::onClosedFree);
+        return false;
+    }
+    mSelf   = self;
+    mHandle = handle.release();
+    return true;
+}
+
+bool UvTimer::restart(std::uint64_t timeoutMs, Callback* cb) {
+    if (!mHandle || !mSelf || !mSelf->mUvTimerStop || !mSelf->mUvTimerStart)
+        return false;
+    mSelf->mUvTimerStop(mHandle);
+    return mSelf->mUvTimerStart(mHandle, cb, timeoutMs, 0u) == 0;
+}
+
+void UvTimer::reset() {
+    auto* h = std::exchange(mHandle, nullptr);
+    auto* s = std::exchange(mSelf, nullptr);
+    if (!h)
+        return;
+    *reinterpret_cast<void**>(h) = nullptr;
+    if (s && s->mUvClose) {
+        if (s->mUvTimerStop)
+            s->mUvTimerStop(h);
+        if (!s->mUvIsClosing || !s->mUvIsClosing(h))
+            s->mUvClose(h, &UvTimer::onClosedFree);
+        return;
+    }
+    std::unique_ptr<std::uint8_t[]> owned(h);
+}
+
+void ExternalCdpClientRef::send(std::string_view message) const {
+    if (mSelf && mClient && !message.empty())
+        mSelf->sendExternalCdp(mClient, message.data(), message.size());
+}
+
+void ExternalCdpClientRef::reset(bool hostAlreadyClosed) {
+    if (void* c = std::exchange(mClient, nullptr)) {
+        if (auto* s = std::exchange(mSelf, nullptr))
+            s->teardownExternalCdpClient(c, hostAlreadyClosed);
+    } else {
+        mSelf = nullptr;
+    }
+}
+
+namespace {
+
+    struct DeferredDeleteOp {
+        void*                     obj;
+        void                      (*uvClose)(void*, void (*)(void*));
+        int                       (*uvIsClosing)(const void*);
+        std::vector<std::uint8_t> timerStorage;
+    };
+
+    void onDeferredDeleteClosed(void* handle) {
+        std::unique_ptr<DeferredDeleteOp> done(*reinterpret_cast<DeferredDeleteOp**>(handle));
+    }
+
+    void onDeferredDeleteTimer(void* handle) {
+        auto* pending = *reinterpret_cast<DeferredDeleteOp**>(handle);
+        if (!pending)
+            return;
+        void* target = std::exchange(pending->obj, nullptr);
+        if (target)
+            NativeDevTools::virtualDelete(target);
+        if (pending->uvClose && (!pending->uvIsClosing || !pending->uvIsClosing(handle)))
+            pending->uvClose(handle, &onDeferredDeleteClosed);
+    }
+
+} // namespace
+
+void NativeDevTools::deferVirtualDelete(void* obj) {
+    if (!obj)
+        return;
+    void* const loop = browserUvLoop();
+    if (!loop || !mUvTimerInit || !mUvTimerStart || !mUvClose || !mUvIsClosing) {
+        logWarn("[frontend] uv timer unavailable — falling back to sync virtualDelete");
+        virtualDelete(obj);
+        return;
+    }
+    auto op = std::make_unique<DeferredDeleteOp>(
+            DeferredDeleteOp{obj, mUvClose, mUvIsClosing, std::vector<std::uint8_t>(mUvTimerBytes, 0u)});
+    *reinterpret_cast<void**>(op->timerStorage.data()) = op.get();
+    if (mUvTimerInit(loop, op->timerStorage.data()) != 0) {
+        virtualDelete(obj);
+        return;
+    }
+    if (mUvTimerStart(op->timerStorage.data(), &onDeferredDeleteTimer, 0u, 0u) != 0) {
+        void* target = std::exchange(op->obj, nullptr);
+        auto* raw    = op.release();
+        if (!mUvIsClosing(raw->timerStorage.data()))
+            mUvClose(raw->timerStorage.data(), &onDeferredDeleteClosed);
+        if (target)
+            virtualDelete(target);
+        return;
+    }
+    op.release();
 }
 
 void NativeDevTools::installAttachClientHook() {
@@ -273,7 +480,7 @@ void NativeDevTools::installAttachClientHook() {
         logError("hook AttachClient failed: {}", hook.error().message);
         return;
     }
-    mHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mHook = std::move(hook.value());
     logInfo("hooked AttachClient @ {:#x}", entry);
 }
 
@@ -287,11 +494,9 @@ void NativeDevTools::installDrainHook() {
             entry,
             [this](auto& original, void* ah, void* out) -> void* {
                 if (ah) {
-                    addRefAgentHost(ah);
+                    auto guard = AgentHostRef::retain(this, ah);
                     forceDetachAllSessions(ah);
-                    void* ret = original(ah, out);
-                    releaseAgentHost(ah);
-                    return ret;
+                    return original(ah, out);
                 }
                 return original(ah, out);
             });
@@ -299,7 +504,7 @@ void NativeDevTools::installDrainHook() {
         logError("hook ForceDetachAllSessions failed: {}", hook.error().message);
         return;
     }
-    mDrainHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mDrainHook = std::move(hook.value());
     logInfo("hooked ForceDetachAllSessions @ {:#x}", entry);
 
 #if NDT_HOOK_FORCE_DETACH_ALL_SESSIONS
@@ -310,11 +515,9 @@ void NativeDevTools::installDrainHook() {
             virt,
             [this](auto& original, void* ah, void* out) -> void* {
                 if (ah) {
-                    addRefAgentHost(ah);
+                    auto guard = AgentHostRef::retain(this, ah);
                     forceDetachAllSessions(ah);
-                    void* ret = original(ah, out);
-                    releaseAgentHost(ah);
-                    return ret;
+                    return original(ah, out);
                 }
                 return original(ah, out);
             });
@@ -322,7 +525,7 @@ void NativeDevTools::installDrainHook() {
         logError("hook ForceDetachAllSessions (virtual) failed: {}", vhook.error().message);
         return;
     }
-    mDrainVirtualHook = std::make_unique<decltype(vhook)::value_type>(std::move(vhook.value()));
+    mDrainVirtualHook = std::move(vhook.value());
     logInfo("hooked ForceDetachAllSessions (virtual) @ {:#x}", virt);
 #endif
 }
@@ -343,7 +546,7 @@ void NativeDevTools::installAttachToAgentHook() {
         logError("hook AttachToAgent failed: {}", hook.error().message);
         return;
     }
-    mAttachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mAttachHook = std::move(hook.value());
     logInfo("hooked AttachToAgent @ {:#x}", entry);
 #endif
 }
@@ -377,7 +580,7 @@ void NativeDevTools::installSetRendererInternalHook() {
         logError("hook SetRendererInternal failed: {}", hook.error().message);
         return;
     }
-    mSetRendererHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mSetRendererHook = std::move(hook.value());
     logInfo("hooked DevToolsRendererChannel::SetRendererInternal @ {:#x}", entry);
 #endif
 }
@@ -402,7 +605,7 @@ void NativeDevTools::installDetachHook() {
         logError("hook Debugger::Detach failed: {}", hook.error().message);
         return;
     }
-    mDetachHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mDetachHook = std::move(hook.value());
     logInfo("hooked Debugger::Detach @ {:#x}", entry);
 }
 
@@ -440,7 +643,7 @@ void NativeDevTools::installCloseDevToolsHook() {
         logError("hook ISWC::CloseDevTools failed: {}", hook.error().message);
         return;
     }
-    mCloseDevToolsHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mCloseDevToolsHook = std::move(hook.value());
     logInfo("hooked ISWC::CloseDevTools(orch) @ {:#x}", entry);
 }
 

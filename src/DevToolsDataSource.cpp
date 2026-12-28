@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <string>
 
 namespace ndt {
@@ -84,11 +85,18 @@ bool NativeDevTools::loadBundledPak() {
 }
 
 const std::string* NativeDevTools::decodeResource(const std::string& rel) {
-    static std::map<std::string, std::string> cache;
-    if (auto it = cache.find(rel); it != cache.end())
-        return it->second.empty() ? nullptr : &it->second;
+    // Immortal cache: RefCountedStaticMemory points directly into std::string buffers, so the map
+    // must outlive Chromium IO threads at process exit. std::map guarantees node pointer stability.
+    static NoDestructor<std::mutex>                         cacheMu;
+    static NoDestructor<std::map<std::string, std::string>> cache;
+    {
+        std::lock_guard lock(*cacheMu);
+        if (auto it = cache->find(rel); it != cache->end())
+            return it->second.empty() ? nullptr : &it->second;
+    }
     const auto fail = [&]() -> const std::string* {
-        cache.emplace(rel, std::string{});
+        std::lock_guard lock(*cacheMu);
+        cache->emplace(rel, std::string{});
         return nullptr;
     };
 
@@ -118,11 +126,43 @@ const std::string* NativeDevTools::decodeResource(const std::string& rel) {
     } else {
         out.assign(reinterpret_cast<const char*>(blob), len); // raw (uncompressed) entry
     }
-    auto [it, _] = cache.emplace(rel, std::move(out));
-    static int n = 0;
-    if (++n <= 6 || n % 100 == 0)
-        logInfo("[dock] devtools:// decoded #{} {} ({}B)", n, rel, it->second.size());
-    return it->second.empty() ? nullptr : &it->second;
+    if (rel == "models/live-metrics/web-vitals-injected/web-vitals-injected.generated.js") {
+        // Ensure kill-switch releases retained PerformanceEventTiming/observer arrays and restores prototypes.
+        static constexpr std::string_view kOrigKill =
+                "window.__chromium_devtools_kill_live_metrics=()=>{if(!Ie){for(const e of Se)e.disconnect();"
+                "for(const e of Ee)window.removeEventListener(...e);for(const e of be)document.removeEventListener(...e);"
+                "Ie=!0}};";
+        static constexpr std::string_view kFixedKill =
+                "window.__chromium_devtools_kill_live_metrics=()=>{if(!Ie){for(const e of Se)e.disconnect();"
+                "for(const e of Ee)window.removeEventListener(...e);for(const e of be)document.removeEventListener(...e);"
+                "Se.length=0;Ee.length=0;be.length=0;Pe.length=0;F.length=0;w.length=0;P.clear();"
+                "ee.length=0;te.length=0;ie.clear();Z=void 0;"
+                "if(Window.prototype.addEventListener!==Le)Window.prototype.addEventListener=Le;"
+                "if(Document.prototype.addEventListener!==De)Document.prototype.addEventListener=De;"
+                "if(globalThis.PerformanceObserver===Ce)globalThis.PerformanceObserver=Object.getPrototypeOf(Ce);"
+                "Ie=!0}};";
+        if (const auto pos = out.find(kOrigKill); pos != std::string::npos) {
+            out.replace(pos, kOrigKill.size(), kFixedKill);
+            logInfo("[dock] patched web-vitals-injected kill switch for full GC release");
+        } else {
+            logWarn("[dock] web-vitals-injected kill switch pattern not found (pak updated?)");
+        }
+    }
+    const std::string* cachedPtr = nullptr;
+    std::size_t        cachedSz  = 0;
+    int                decodedNo = 0;
+    {
+        std::lock_guard lock(*cacheMu);
+        auto [it, inserted] = cache->emplace(rel, std::move(out));
+        cachedPtr           = it->second.empty() ? nullptr : &it->second;
+        cachedSz            = it->second.size();
+        static int n        = 0;
+        if (inserted)
+            decodedNo = ++n;
+    }
+    if (decodedNo > 0 && (decodedNo <= 6 || decodedNo % 100 == 0))
+        logInfo("[dock] devtools:// decoded #{} {} ({}B)", decodedNo, rel, cachedSz);
+    return cachedPtr;
 }
 
 void NativeDevTools::installBundledDataSourceHook() {
@@ -172,7 +212,7 @@ void NativeDevTools::installBundledDataSourceHook() {
         logError("[dock] hook StartBundledDataRequest failed: {}", hook.error().message);
         return;
     }
-    mBundledHook = std::make_unique<decltype(hook)::value_type>(std::move(hook.value()));
+    mBundledHook = std::move(hook.value());
     logInfo("[dock] hooked BundledDataSource::StartBundledDataRequest @ {:#x} ({} bundled resources)",
             entry,
             mPathToId.size());
