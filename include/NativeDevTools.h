@@ -144,6 +144,7 @@ private:
     bool                 loadBundledPak();
     std::string          committingUrl(void* navReq) const;
     static std::string   readLibcxxString(const void* strPtr);
+    void                 freeLibcxxString(const void* strPtr) const;
     static std::uint32_t valueTag(const void* value);
     static const void*   dictFindValue(const void* dict, std::string_view key);
     const std::string&   compatScript();
@@ -239,7 +240,9 @@ private:
 
     Memory::Address mBase{};
     std::size_t     mApiWcIswcOff{}; // api::WebContents -> inspectable_web_contents_ (derived)
+#if !NDT_SESSION_MODE_VIRTUAL
     std::ptrdiff_t  mSessionModeOff{sym::kSessionModeVptrOff}; // vptr-relative GetSessionMode() constant
+#endif
     bool            mResolveFailed{};
     bool            mRendererChannel{};
     bool            mAppHandlers{};

@@ -26,8 +26,12 @@ void* NativeDevTools::createDevToolsWc(void* pageWc, void* pageIswc, const std::
     if (*reinterpret_cast<std::int32_t*>(cp + 0x14) != -2)
         logWarn("[wc] CreateParams cp[+0x14] != -2 (Create may not take the normal path)");
 
+#if NDT_ABI_ARM64_ITANIUM
+    void* newWc = mWcCreate(cp).ptr;
+#else
     void* newWc = nullptr;
     mWcCreate(&newWc, cp);
+#endif
     if (!newWc) {
         logWarn("[wc] WebContents::Create returned null — abort");
         return nullptr;

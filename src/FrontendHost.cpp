@@ -82,16 +82,27 @@ namespace {
 std::string NativeDevTools::readLibcxxString(const void* strPtr) {
     if (!strPtr)
         return {};
-    const std::uint8_t flag = rd<std::uint8_t>(strPtr);
-    const char*        data = nullptr;
-    std::uint64_t      size = 0;
-    if (flag & 1) {
-        size = rd<std::uint64_t>(static_cast<const char*>(strPtr) + 8);
-        data = rd<const char*>(static_cast<const char*>(strPtr) + 16);
+    const auto*   p    = static_cast<const std::uint8_t*>(strPtr);
+    const char*   data = nullptr;
+    std::uint64_t size = 0;
+#if NDT_CHROMIUM_ALT_STRING_LAYOUT
+    if (p[23] & 0x80u) {
+        data = rd<const char*>(p);
+        size = rd<std::uint64_t>(p + 8);
     } else {
-        data = static_cast<const char*>(strPtr) + 1;
+        data = reinterpret_cast<const char*>(p);
+        size = p[23];
+    }
+#else
+    const std::uint8_t flag = p[0];
+    if (flag & 1u) {
+        size = rd<std::uint64_t>(p + 8);
+        data = rd<const char*>(p + 16);
+    } else {
+        data = reinterpret_cast<const char*>(p + 1);
         size = static_cast<std::uint64_t>(flag) >> 1;
     }
+#endif
     if (!data || size == 0 || size > (16u << 20))
         return {};
     return std::string(data, static_cast<std::size_t>(size));
@@ -345,8 +356,9 @@ void NativeDevTools::onFrontendFrameCommitted(void* rfh, const std::string& url)
     ScopedSieh hFrontendRemote(this);
     ScopedSieh hFrontendReceiver(this);
     mCreatePair(hFrontendRemote.slot(), hFrontendReceiver.slot());
-    std::string ifaceName = kNameDevToolsFrontend;
-    mGetAssocProxy(proxy, &ifaceName, hFrontendReceiver.slot());
+    const std::string ifaceName = kNameDevToolsFrontend;
+    ChromiumStringBuf ifaceBuf(ifaceName);
+    mGetAssocProxy(proxy, &ifaceBuf, hFrontendReceiver.slot());
     hFrontendReceiver.reset();
 
     struct {
@@ -471,7 +483,8 @@ void NativeDevTools::sendSetupDevToolsFrontend(void* frontendEc, const std::stri
         void*        obj;
         std::int64_t pos;
     } st{msg, -1};
-    mSerString(const_cast<std::string*>(&apiScript), &st);
+    ChromiumStringBuf scriptBuf(apiScript);
+    mSerString(&scriptBuf, &st);
     bufbase = rd<char*>(msg + 0x18); // re-read: mSerString may have grown (relocated) the buffer
     if (!bufbase) {
         logWarn("[frontend] setup: re-read bufbase failed");
@@ -701,6 +714,49 @@ bool NativeDevTools::resolveHandleScopeLayout() {
         std::memcpy(&v, code + i, sizeof(v));
         return v;
     };
+#if defined(CloverNT_ARCH_ARM64)
+    if (const std::uint32_t w0 = d32(0); (w0 & 0xFC000000u) == 0x14000000u) {
+        std::int32_t imm26 = static_cast<std::int32_t>(w0 & 0x03FFFFFFu);
+        if (imm26 & 0x02000000)
+            imm26 |= static_cast<std::int32_t>(0xFC000000u);
+        code += static_cast<std::ptrdiff_t>(imm26) * 4;
+    }
+    std::uint32_t isoMask = 1u << 1; // X1 = v8::Isolate*
+    for (std::size_t idx = 0; idx < 48 && !(mHsNextOff && mHsLimitOff && mHsLevelOff); ++idx) {
+        const std::uint32_t w = d32(idx * 4);
+        if ((w & 0xFFE0FFE0u) == 0xAA0003E0u) { // MOV Xd, Xm
+            const std::uint32_t src = (w >> 16) & 31u;
+            const std::uint32_t dst = w & 31u;
+            if (isoMask & (1u << src))
+                isoMask |= (1u << dst);
+            else
+                isoMask &= ~(1u << dst);
+            continue;
+        }
+        const std::uint32_t rn = (w >> 5) & 31u;
+        if (!(isoMask & (1u << rn)))
+            continue;
+        if ((w & 0xFFC00000u) == 0xF9400000u) { // LDR Xt, [Xiso, #imm]
+            const std::uint32_t off = ((w >> 10) & 0xFFFu) * 8u;
+            if (!mHsNextOff && off >= 0x100u)
+                mHsNextOff = off;
+            else if (mHsNextOff && !mHsLimitOff && off == mHsNextOff + 8u)
+                mHsLimitOff = off;
+        } else if (mHsLimitOff && !mHsLevelOff && (w & 0xFFC00000u) == 0xB9400000u) { // LDR Wt, [Xiso, #imm]
+            const std::uint32_t off = ((w >> 10) & 0xFFFu) * 4u;
+            if (off == mHsLimitOff + 8u) {
+                for (std::size_t k = 1; k <= 2 && idx + k < 48; ++k) {
+                    const std::uint32_t wk = d32((idx + k) * 4);
+                    if ((wk & 0xFFC00000u) == 0xB9000000u && ((wk >> 5) & 31u) == rn &&
+                        ((wk >> 10) & 0xFFFu) * 4u == off) {
+                        mHsLevelOff = off;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#else
     for (std::size_t i = 0; i + 7 <= 0x80 && !(mHsNextOff && mHsLimitOff && mHsLevelOff); ++i) {
         if (!mHsNextOff && code[i] == 0x48 && code[i + 1] == 0x8B && code[i + 2] == 0x86) // mov rax,[rsi+d32]
             mHsNextOff = d32(i + 3);
@@ -709,6 +765,7 @@ bool NativeDevTools::resolveHandleScopeLayout() {
         else if (!mHsLevelOff && code[i] == 0xFF && code[i + 1] == 0x86) // inc dword [rsi+d32]
             mHsLevelOff = d32(i + 2);
     }
+#endif
     const bool ok = mHsNextOff && mHsLimitOff == mHsNextOff + 8 && mHsLevelOff == mHsLimitOff + 8;
     if (!ok) {
         logWarn("[context] HandleScopeData layout not recognised (next={:#x} limit={:#x} level={:#x})",

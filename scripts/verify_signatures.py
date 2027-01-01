@@ -13,6 +13,8 @@ HEADERS = {
     "windows-x64": ROOT / "include" / "symbols" / "Windows.x64.h",
     "windows-arm64": ROOT / "include" / "symbols" / "Windows.arm64.h",
     "linux-x64": ROOT / "include" / "symbols" / "Linux.x64.h",
+    "darwin-x64": ROOT / "include" / "symbols" / "Darwin.x64.h",
+    "darwin-arm64": ROOT / "include" / "symbols" / "Darwin.arm64.h",
 }
 MULTI_OK = {"kCbMethodName"}
 
@@ -63,7 +65,49 @@ def compile_pattern(pattern: str) -> re.Pattern[bytes]:
     return re.compile(b"".join(raw), re.DOTALL)
 
 
-def text_section(path: Path) -> tuple[bytes, int]:
+def macho_text_section(data: bytes, path: Path, platform: str) -> tuple[bytes, int]:
+    want_cpu = 0x0100000C if "arm64" in platform else 0x01000007
+    slice_off = 0
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    if magic_be in (0xCAFEBABE, 0xCAFEBABF):
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        matched = None
+        for i in range(nfat):
+            if magic_be == 0xCAFEBABE:
+                cputype, _, off, _, _ = struct.unpack_from(">IIIII", data, 8 + i * 20)
+            else:
+                cputype, _, off, _, _, _ = struct.unpack_from(">IIQQII", data, 8 + i * 32)
+            if cputype == want_cpu:
+                matched = off
+                break
+        if matched is None:
+            raise RuntimeError(f"{path}: no Mach-O slice for {platform} (cputype {want_cpu:#x})")
+        slice_off = matched
+
+    mh_magic, cputype, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, slice_off)
+    if mh_magic != 0xFEEDFACF:
+        raise RuntimeError(f"{path}: unsupported Mach-O magic {mh_magic:#x}")
+    if cputype != want_cpu:
+        raise RuntimeError(f"{path}: Mach-O cputype {cputype:#x} does not match {platform}")
+
+    lc = slice_off + 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, lc)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            segname = data[lc + 8:lc + 24].rstrip(b"\x00")
+            if segname == b"__TEXT":
+                nsects = struct.unpack_from("<I", data, lc + 64)[0]
+                for i in range(nsects):
+                    sec = lc + 72 + i * 80
+                    sectname = data[sec:sec + 16].rstrip(b"\x00")
+                    if sectname == b"__text":
+                        addr, size, fileoff = struct.unpack_from("<QQI", data, sec + 32)
+                        return data[slice_off + fileoff:slice_off + fileoff + size], addr
+        lc += cmdsize
+    raise RuntimeError(f"{path}: no __TEXT,__text section")
+
+
+def text_section(path: Path, platform: str) -> tuple[bytes, int]:
     data = path.read_bytes()
     if data[:2] == b"MZ":
         try:
@@ -75,6 +119,8 @@ def text_section(path: Path) -> tuple[bytes, int]:
             if s.Name.rstrip(b"\x00") == b".text":
                 return s.get_data(), pe.OPTIONAL_HEADER.ImageBase + s.VirtualAddress
         raise RuntimeError(f"{path}: no .text section")
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\xcf\xfa\xed\xfe"):
+        return macho_text_section(data, path, platform)
     try:
         import lief
         s = lief.parse(str(path)).get_section(".text")
@@ -142,7 +188,7 @@ def main() -> int:
     texts = {}
     for b in args.binaries:
         tag = (re.search(r"\d{4,6}", str(b)) or re.search(r"[^/\\]+$", str(b))).group(0)
-        texts[tag] = text_section(b)
+        texts[tag] = text_section(b, args.platform)
 
     header_line = "anchor".ljust(28) + "".join(v.rjust(9) for v in texts) + "  verdict / decoded (first binary)"
     print(header_line)

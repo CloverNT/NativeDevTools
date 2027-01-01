@@ -45,9 +45,10 @@ add_library(${PROJECT_NAME} SHARED
         src/NativeWc.cpp
         src/DevToolsDataSource.cpp
         $<$<PLATFORM_ID:Windows>:src/Platform.Windows.cpp>
-        $<$<PLATFORM_ID:Linux>:src/Platform.Linux.cpp>)
+        $<$<PLATFORM_ID:Linux>:src/Platform.Linux.cpp>
+        $<$<PLATFORM_ID:Darwin>:src/Platform.Darwin.cpp>)
 set_target_properties(${PROJECT_NAME} PROPERTIES
-        PREFIX "" # no lib prefix: entry = <name>.dll / <name>.so
+        PREFIX "" # no lib prefix: entry = <name>.dll / <name>.so / <name>.dylib
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
@@ -57,6 +58,19 @@ target_include_directories(${PROJECT_NAME} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include")
 if (WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE CloverCore CloverNT::Runtime nlohmann_json::nlohmann_json)
+elseif (APPLE)
+    target_include_directories(${PROJECT_NAME} PRIVATE
+            $<TARGET_PROPERTY:CloverCore,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+            CloverNT::CompileOptions
+            CloverNT::Runtime
+            nlohmann_json::nlohmann_json)
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+            BUILD_RPATH "@loader_path"
+            INSTALL_RPATH "@loader_path")
+    target_link_options(${PROJECT_NAME} PRIVATE
+            "LINKER:-undefined,dynamic_lookup"
+            $<$<NOT:$<CONFIG:Debug>>:LINKER:-dead_strip>)
 else ()
     target_include_directories(${PROJECT_NAME} PRIVATE
             $<TARGET_PROPERTY:CloverCore,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -76,6 +90,8 @@ set(PLUGIN_DIST "${CMAKE_BINARY_DIR}/dist/${PROJECT_NAME}")
 
 if (WIN32)
     set(PLUGIN_PLATFORM "windows")
+elseif (APPLE)
+    set(PLUGIN_PLATFORM "macos")
 else ()
     set(PLUGIN_PLATFORM "linux")
 endif ()
@@ -87,6 +103,13 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${PROJECT_NAME}>" "${PLUGIN_DIST}/"
         COMMENT "Packaging ${PROJECT_NAME} -> ${PLUGIN_DIST}"
         VERBATIM)
+
+if (APPLE)
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND codesign --force --sign - --timestamp=none "${PLUGIN_DIST}/${PLUGIN_ENTRY}"
+            COMMENT "Ad-hoc signing ${PLUGIN_DIST}/${PLUGIN_ENTRY}"
+            VERBATIM)
+endif ()
 
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/devtools_resources.pak")
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD

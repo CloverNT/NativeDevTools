@@ -3,14 +3,22 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 #include <CloverNT/API/Memory/Memory.hpp>
 
 
-#if defined(CloverNT_SYSTEM_LINUX)
+#if defined(CloverNT_SYSTEM_LINUX) || defined(CloverNT_SYSTEM_MACOS)
     #define NDT_ABI_ITANIUM 1
 #else
     #define NDT_ABI_ITANIUM 0
+#endif
+
+#if NDT_ABI_ITANIUM && defined(CloverNT_ARCH_ARM64)
+    #define NDT_ABI_ARM64_ITANIUM 1
+#else
+    #define NDT_ABI_ARM64_ITANIUM 0
 #endif
 
 namespace ndt::sym {
@@ -68,11 +76,123 @@ struct TwoWords {
     #include "symbols/Windows.arm64.h"
 #elif defined(CloverNT_SYSTEM_LINUX) && defined(CloverNT_ARCH_X64)
     #include "symbols/Linux.x64.h"
+#elif defined(CloverNT_SYSTEM_MACOS) && defined(CloverNT_ARCH_X64)
+    #include "symbols/Darwin.x64.h"
+#elif defined(CloverNT_SYSTEM_MACOS) && defined(CloverNT_ARCH_ARM64)
+    #include "symbols/Darwin.arm64.h"
 #else
-    #error "NativeDevTools: unsupported platform (supported: Windows x64, Windows ARM64, Linux x64)"
+    #error "NativeDevTools: unsupported platform (supported: Windows x64/ARM64, Linux x64, macOS x64/ARM64)"
+#endif
+
+#ifndef NDT_SESSION_MODE_VIRTUAL
+    #define NDT_SESSION_MODE_VIRTUAL 0
+#endif
+#ifndef NDT_CHROMIUM_ALT_STRING_LAYOUT
+    #define NDT_CHROMIUM_ALT_STRING_LAYOUT 0
 #endif
 
 namespace ndt::sym {
+
+// Indirect-return wrappers for AAPCS64 (X8 return slot: non-trivial dtor or >16B composite).
+struct RawUptr {
+    void* ptr{};
+    ~RawUptr() {}
+};
+
+struct DispatchResp {
+    alignas(8) std::uint8_t bytes[32]{};
+};
+
+struct RawStr24 {
+    alignas(8) std::uint8_t bytes[24]{};
+};
+
+struct RawGurl {
+    alignas(8) std::uint8_t bytes[0x78]{};
+};
+
+struct RawOriginOpt {
+    alignas(8) std::uint8_t bytes[0x58]{};
+};
+
+// Non-owning 24B std::string / std::u16string buffer matching QQNT's Chromium libc++ layout.
+// Caller must keep the backing std::string / std::u16string alive across the call.
+struct ChromiumStringBuf {
+    alignas(8) std::uint8_t bytes[24]{};
+
+    explicit ChromiumStringBuf(const std::string& s) noexcept {
+        const std::size_t n = s.size();
+#if NDT_CHROMIUM_ALT_STRING_LAYOUT
+        if (n <= 22) {
+            if (n)
+                std::memcpy(bytes, s.data(), n);
+            bytes[23] = static_cast<std::uint8_t>(n);
+        } else {
+            const char*         data = s.c_str();
+            const std::uint64_t size = n;
+            const std::uint64_t cap  = (static_cast<std::uint64_t>(n) + 1u) | (std::uint64_t{1} << 63);
+            std::memcpy(bytes, &data, 8);
+            std::memcpy(bytes + 8, &size, 8);
+            std::memcpy(bytes + 16, &cap, 8);
+        }
+#else
+        if (n <= 22) {
+            bytes[0] = static_cast<std::uint8_t>(n << 1);
+            if (n)
+                std::memcpy(bytes + 1, s.data(), n);
+        } else {
+            const std::uint64_t cap  = ((static_cast<std::uint64_t>(n) + 16u) & ~std::uint64_t{1}) | 1u;
+            const std::uint64_t size = n;
+            const char*         data = s.c_str();
+            std::memcpy(bytes, &cap, 8);
+            std::memcpy(bytes + 8, &size, 8);
+            std::memcpy(bytes + 16, &data, 8);
+        }
+#endif
+    }
+    ChromiumStringBuf(const ChromiumStringBuf&)            = delete;
+    ChromiumStringBuf& operator=(const ChromiumStringBuf&) = delete;
+};
+
+struct ChromiumU16StringBuf {
+    alignas(8) std::uint8_t bytes[24]{};
+
+    explicit ChromiumU16StringBuf(const std::u16string& s) noexcept {
+        const std::size_t n = s.size();
+#if NDT_CHROMIUM_ALT_STRING_LAYOUT
+        if (n <= 10) {
+            if (n)
+                std::memcpy(bytes, s.data(), n * sizeof(char16_t));
+            bytes[23] = static_cast<std::uint8_t>(n);
+        } else {
+            const char16_t*     data = s.c_str();
+            const std::uint64_t size = n;
+            const std::uint64_t cap  = (static_cast<std::uint64_t>(n) + 1u) | (std::uint64_t{1} << 63);
+            std::memcpy(bytes, &data, 8);
+            std::memcpy(bytes + 8, &size, 8);
+            std::memcpy(bytes + 16, &cap, 8);
+        }
+#else
+        if (n <= 10) {
+            bytes[0] = static_cast<std::uint8_t>(n << 1);
+            if (n)
+                std::memcpy(bytes + 2, s.data(), n * sizeof(char16_t));
+        } else {
+            const std::uint64_t cap  = ((static_cast<std::uint64_t>(n) + 16u) & ~std::uint64_t{1}) | 1u;
+            const std::uint64_t size = n;
+            const char16_t*     data = s.c_str();
+            std::memcpy(bytes, &cap, 8);
+            std::memcpy(bytes + 8, &size, 8);
+            std::memcpy(bytes + 16, &data, 8);
+        }
+#endif
+    }
+    ChromiumU16StringBuf(const ChromiumU16StringBuf&)            = delete;
+    ChromiumU16StringBuf& operator=(const ChromiumU16StringBuf&) = delete;
+};
+
+static_assert(sizeof(ChromiumStringBuf) == 24);
+static_assert(sizeof(ChromiumU16StringBuf) == 24);
 
 using NewFn                 = void*(std::uint64_t);
 using CtorFn                = void(void*, void*, std::uint32_t); // DevToolsSession::ctor(session, client, mode)
@@ -136,7 +256,11 @@ using PreHandleKeyboardFn = std::uint64_t(void*, void*, void*); // (api_wc deleg
 using DispatchProtoSendFn = void(void*, void*, SpanArg);        // DevToolsAgentHostImpl::DispatchProtocolMessage
 using GetBrowserContextFn = void*(void*);                       // (wc) -> content::BrowserContext*
 using CreateParamsFn      = void(void*, void*, void*);          // (cp, ctx, &base::Location)
+#if NDT_ABI_ARM64_ITANIUM
+using WcCreateFn          = RawUptr(void*);                     // (&CreateParams) -> unique_ptr<WC> in X8
+#else
 using WcCreateFn          = void(void*, void*);                 // (&out unique_ptr<WC>, &CreateParams)
+#endif
 using GurlCtorFn          = void(void*, SpanArg);               // GURL::GURL(gurl, std::string_view)
 using LoadUrlParamsFn     = void(void*, void*);                 // (lp, &GURL)
 using ExecJsForTestsFn    = void(void*, void*, void*, int);     // (rfh, &u16js, JavaScriptResultCallback, world_id)
@@ -157,7 +281,11 @@ using AddObserverFn           = void(void*);             // DevToolsAgentHost::A
 using RemoveObserverFn        = void(void*);             // DevToolsAgentHost::RemoveObserver(observer)
 using TargetSessionDetachFn   = void(void*, char);       // TargetHandler::Session::Detach(session, host_closed)
 using TargetSessionDtorFn     = void(void*);             // TargetHandler::Session::~Session(session)
+#if NDT_ABI_ARM64_ITANIUM
+using CreateTargetInfoFn      = RawUptr(void*);          // CreateTargetInfo(agent_host) -> unique_ptr in X8
+#else
 using CreateTargetInfoFn      = void*(void*, void*);     // CreateTargetInfo(&out_uptr, agent_host)
+#endif
 
 inline constexpr std::size_t kAhIsAttachedVtOff     = 0x18;
 inline constexpr std::size_t kAhGetIdVtOff          = 0x30;
@@ -203,9 +331,15 @@ using GetForIdFn                 = void*(const void*);     // (&id_str) -> DevTo
 using CreateChildSessionFn       = void*(void*, const void*, void*, void*, std::uint32_t, void*);
 using ChildSessionCtorFn         = void(void*, void*, const void*, void*, std::uint32_t);
 using ChildSessionMapIdxFn       = void**(void*, const void*);
+#if NDT_ABI_ARM64_ITANIUM
+using TargetGetTargetsFn         = DispatchResp(void*, void**, void**);
+using TargetSetDiscoverFn        = DispatchResp(void*, char, void**);
+using TargetFilterDefaultFn      = RawUptr();
+#else
 using TargetGetTargetsFn         = void*(void*, void*, void**, void**);
 using TargetSetDiscoverFn        = void*(void*, void*, char, void**);
 using TargetFilterDefaultFn      = void*(void**);
+#endif
 using TargetFilterMatchTypeFn    = char(void*, const char*, std::size_t);
 using TargetHostCreatedFn        = void(void*, void*);
 using LoadUrlWithParamsFn        = TwoWords(void*, void*); // (navctrl, &LoadURLParams) -> WeakPtr in RAX:RDX

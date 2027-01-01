@@ -59,16 +59,36 @@ namespace {
         auto* r = static_cast<std::uint8_t*>(retbuf);
         for (int i = 0; i < 24; ++i)
             r[i] = 0;
+#if NDT_CHROMIUM_ALT_STRING_LAYOUT
+        r[0]  = 'O';
+        r[1]  = 't';
+        r[2]  = 'h';
+        r[3]  = 'e';
+        r[4]  = 'r';
+        r[23] = 5u;
+#else
         r[0] = static_cast<std::uint8_t>(5u << 1);
         r[1] = 'O';
         r[2] = 't';
         r[3] = 'h';
         r[4] = 'e';
         r[5] = 'r';
+#endif
         return retbuf;
     }
 
-#if NDT_ABI_ITANIUM
+#if NDT_ABI_ARM64_ITANIUM
+    RawOriginOpt cdpNavInitiatorOrigin(void* /*t*/) {
+        RawOriginOpt out{};
+        navInitiatorOrigin(out.bytes);
+        return out;
+    }
+    RawStr24 cdpTypeForMetrics(void* /*t*/) {
+        RawStr24 out{};
+        typeForMetrics(out.bytes);
+        return out;
+    }
+#elif NDT_ABI_ITANIUM
     void* cdpNavInitiatorOrigin(void* retbuf, void* /*t*/) {
         return navInitiatorOrigin(retbuf);
     }
@@ -334,11 +354,12 @@ void NativeDevTools::runFrontendJs(void* rfh, const std::string& asciiScript) {
     u16.reserve(asciiScript.size());
     for (const char ch: asciiScript)
         u16.push_back(static_cast<char16_t>(static_cast<unsigned char>(ch)));
+    ChromiumU16StringBuf u16Buf(u16);
 #if NDT_CALLBACK_BY_VALUE
-    mExecJs(rfh, &u16, nullptr, 0);
+    mExecJs(rfh, &u16Buf, nullptr, 0);
 #else
     alignas(8) std::uint8_t cb[16] = {0};
-    mExecJs(rfh, &u16, cb, 0);
+    mExecJs(rfh, &u16Buf, cb, 0);
 #endif
 }
 
