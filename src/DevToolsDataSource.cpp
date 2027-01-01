@@ -127,6 +127,22 @@ const std::string* NativeDevTools::decodeResource(const std::string& rel) {
         out.assign(reinterpret_cast<const char*>(blob), len); // raw (uncompressed) entry
     }
     if (rel == "models/live-metrics/web-vitals-injected/web-vitals-injected.generated.js") {
+        // Bound Document.prototype.addEventListener tracking while DevTools stays open, and remove on removeEventListener.
+        static constexpr std::string_view kOrigDocHook =
+                "const De=Document.prototype.addEventListener;Document.prototype.addEventListener=function(...e){return "
+                "be.push(e),De.call(this,...e)};";
+        static constexpr std::string_view kFixedDocHook =
+                "const De=Document.prototype.addEventListener,Dr=Document.prototype.removeEventListener;"
+                "Document.prototype.addEventListener=function(...e){"
+                "if(be.length>=64){const old=be.shift();if(old)try{Dr.call(this,...old)}catch{}}"
+                "be.push(e);return De.call(this,...e)};"
+                "Document.prototype.removeEventListener=function(...e){"
+                "for(let i=be.length-1;i>=0;--i){if(be[i][0]===e[0]&&be[i][1]===e[1]){be.splice(i,1);break}}"
+                "return Dr.call(this,...e)};";
+        if (const auto docPos = out.find(kOrigDocHook); docPos != std::string::npos) {
+            out.replace(docPos, kOrigDocHook.size(), kFixedDocHook);
+        }
+
         // Ensure kill-switch releases retained PerformanceEventTiming/observer arrays and restores prototypes.
         static constexpr std::string_view kOrigKill =
                 "window.__chromium_devtools_kill_live_metrics=()=>{if(!Ie){for(const e of Se)e.disconnect();"
@@ -139,11 +155,13 @@ const std::string* NativeDevTools::decodeResource(const std::string& rel) {
                 "ee.length=0;te.length=0;ie.clear();Z=void 0;"
                 "if(Window.prototype.addEventListener!==Le)Window.prototype.addEventListener=Le;"
                 "if(Document.prototype.addEventListener!==De)Document.prototype.addEventListener=De;"
+                "if(typeof Dr==='function'&&Document.prototype.removeEventListener!==Dr)"
+                "Document.prototype.removeEventListener=Dr;"
                 "if(globalThis.PerformanceObserver===Ce)globalThis.PerformanceObserver=Object.getPrototypeOf(Ce);"
                 "Ie=!0}};";
         if (const auto pos = out.find(kOrigKill); pos != std::string::npos) {
             out.replace(pos, kOrigKill.size(), kFixedKill);
-            logInfo("[dock] patched web-vitals-injected kill switch for full GC release");
+            logInfo("[dock] patched web-vitals-injected for bounded listeners and full GC release");
         } else {
             logWarn("[dock] web-vitals-injected kill switch pattern not found (pak updated?)");
         }

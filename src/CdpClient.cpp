@@ -20,7 +20,8 @@ namespace {
     constexpr std::uint64_t    kDrainTimeoutMs       = 500u;
     constexpr std::string_view kKillLiveMetricsExpr =
             "(()=>{try{window.__chromium_devtools_kill_live_metrics?.();}catch{}"
-            "try{delete window.__chromium_devtools_kill_live_metrics;delete window.getNodeForIndex;}catch{}})()";
+            "try{delete window.__chromium_devtools_kill_live_metrics;delete window.getNodeForIndex;"
+            "delete window.__chromium_devtools_metrics_reporter;}catch{}})()";
 
     void* cdpDtor(void* thisp, unsigned int /*flags*/) {
         return thisp;
@@ -204,11 +205,19 @@ void NativeDevTools::destroyCdpClient(std::unique_ptr<CdpClient> owned, bool hos
     owned.reset();
 }
 
-void NativeDevTools::sCdpAgentHostClosed(void* client, void* /*agentHost*/) {
+void NativeDevTools::sCdpAgentHostClosed(void* client, void* agentHost) {
     auto* c = reinterpret_cast<CdpClient*>(client);
     if (!c || !c->self)
         return;
     NativeDevTools* self = c->self;
+    // QQNT guts DevToolsAgentHostImpl::DetachClient() to a no-op (xor eax,eax; ret).
+    // If ForceDetachAllSessionsImpl() ever runs unhooked (e.g. during exit after plugin
+    // hooks are removed), Chromium spins in `while (!sessions_.empty())` calling DetachClient
+    // then AgentHostClosed. Always unlink `client` from `agentHost->sessions_` here so that
+    // loop terminates on the first iteration without dangling client dereferences.
+    void* const ah = agentHost ? agentHost : c->agentHost.get();
+    if (ah && self->sessionByClient(static_cast<char*>(ah), client) != nullptr)
+        self->detachClientCleanup(ah, client);
     self->logInfo("[cdp] AgentHostClosed (page={} client={} draining={})", c->pageId, client, c->draining);
     if (c->draining) {
         self->finalizeDrainingCdpClient(c, true);
@@ -423,10 +432,12 @@ void NativeDevTools::noteOutgoingCdp(CdpClient* c, std::string_view message) {
     if (!params)
         return;
 
-    bool activates = false;
+    bool activates    = false;
+    bool isAddScript  = false;
     if (method == "Page.addScriptToEvaluateOnNewDocument") {
-        activates = params->contains("worldName") && (*params)["worldName"].is_string() &&
-                    (*params)["worldName"].get_ref<const std::string&>() == kLiveMetricsWorldName;
+        isAddScript = params->contains("worldName") && (*params)["worldName"].is_string() &&
+                      (*params)["worldName"].get_ref<const std::string&>() == kLiveMetricsWorldName;
+        activates = isAddScript;
     } else if (method == "Runtime.addBinding") {
         activates = (params->contains("name") && (*params)["name"].is_string() &&
                      (*params)["name"].get_ref<const std::string&>() == kLiveMetricsBinding) ||
@@ -442,14 +453,49 @@ void NativeDevTools::noteOutgoingCdp(CdpClient* c, std::string_view message) {
         c->liveMetricsSessions.end()) {
         c->liveMetricsSessions.push_back(sessionId);
     }
+    if (isAddScript && j.contains("id") && j["id"].is_number_integer()) {
+        c->pendingLiveMetricsAddReqs.push_back({sessionId, j["id"].get<std::int64_t>()});
+    }
 }
 
 void NativeDevTools::noteIncomingCdp(CdpClient* c, std::string_view message) {
     if (!c)
         return;
+    if (!c->pendingLiveMetricsAddReqs.empty() && message.find("\"identifier\"") != std::string_view::npos) {
+        const auto j = nlohmann::json::parse(message, nullptr, false);
+        if (j.is_object() && j.contains("id") && j["id"].is_number_integer()) {
+            const auto        reqId     = j["id"].get<std::int64_t>();
+            const std::string sessionId = (j.contains("sessionId") && j["sessionId"].is_string())
+                                                  ? j["sessionId"].get<std::string>()
+                                                  : std::string{};
+            const auto pit = std::find_if(c->pendingLiveMetricsAddReqs.begin(),
+                                          c->pendingLiveMetricsAddReqs.end(),
+                                          [&](const PendingLiveMetricsReq& r) {
+                                              return r.sessionId == sessionId && r.id == reqId;
+                                          });
+            if (pit != c->pendingLiveMetricsAddReqs.end()) {
+                c->pendingLiveMetricsAddReqs.erase(pit);
+                if (j.contains("result") && j["result"].is_object() && j["result"].contains("identifier") &&
+                    j["result"]["identifier"].is_string()) {
+                    const auto& ident  = j["result"]["identifier"].get_ref<const std::string&>();
+                    const bool  exists = std::any_of(c->liveMetricsScripts.begin(),
+                                                     c->liveMetricsScripts.end(),
+                                                     [&](const LiveMetricsScript& s) {
+                                                         return s.sessionId == sessionId && s.identifier == ident;
+                                                     });
+                    if (!exists)
+                        c->liveMetricsScripts.push_back({sessionId, ident});
+                }
+                return;
+            }
+        }
+    }
+
     const bool hasWorld = message.find(kLiveMetricsWorldName) != std::string_view::npos;
-    if (!hasWorld && c->liveMetricsContexts.empty())
+    if (!hasWorld && c->liveMetricsContexts.empty() && c->liveMetricsScripts.empty() &&
+        c->pendingLiveMetricsAddReqs.empty()) {
         return;
+    }
 
     if (hasWorld && message.find("Runtime.executionContextCreated") != std::string_view::npos) {
         const auto j = nlohmann::json::parse(message, nullptr, false);
@@ -484,12 +530,14 @@ void NativeDevTools::noteIncomingCdp(CdpClient* c, std::string_view message) {
         return;
     }
 
-    if (c->liveMetricsContexts.empty())
+    if (c->liveMetricsContexts.empty() && c->liveMetricsScripts.empty() && c->pendingLiveMetricsAddReqs.empty())
         return;
 
-    const bool isDestroyed = message.find("Runtime.executionContextDestroyed") != std::string_view::npos;
-    const bool isCleared   = !isDestroyed && message.find("Runtime.executionContextsCleared") != std::string_view::npos;
-    const bool isDetached  = !isDestroyed && !isCleared && message.find("Target.detachedFromTarget") != std::string_view::npos;
+    const bool isDestroyed =
+            !c->liveMetricsContexts.empty() && message.find("Runtime.executionContextDestroyed") != std::string_view::npos;
+    const bool isCleared = !isDestroyed && !c->liveMetricsContexts.empty() &&
+                           message.find("Runtime.executionContextsCleared") != std::string_view::npos;
+    const bool isDetached = !isDestroyed && !isCleared && message.find("Target.detachedFromTarget") != std::string_view::npos;
     if (!isDestroyed && !isCleared && !isDetached)
         return;
 
@@ -521,6 +569,9 @@ void NativeDevTools::noteIncomingCdp(CdpClient* c, std::string_view message) {
         }
         const auto& detachedId = j["params"]["sessionId"].get_ref<const std::string&>();
         std::erase_if(c->liveMetricsContexts, [&](const LiveMetricsCtx& e) { return e.sessionId == detachedId; });
+        std::erase_if(c->liveMetricsScripts, [&](const LiveMetricsScript& s) { return s.sessionId == detachedId; });
+        std::erase_if(c->pendingLiveMetricsAddReqs,
+                      [&](const PendingLiveMetricsReq& r) { return r.sessionId == detachedId; });
         std::erase(c->liveMetricsSessions, detachedId);
     }
 }
@@ -541,7 +592,7 @@ NativeDevTools::CdpClient* NativeDevTools::findOtherRootLiveMetricsClient(void* 
 
 bool NativeDevTools::beginDrainLiveMetrics(CdpClient* c) {
     if (!c || c->draining || !c->agentHost || !mDispatchProtoSend || c->liveMetricsSessions.empty() ||
-        c->liveMetricsContexts.empty()) {
+        (c->liveMetricsContexts.empty() && c->liveMetricsScripts.empty())) {
         return false;
     }
 
@@ -564,30 +615,68 @@ bool NativeDevTools::beginDrainLiveMetrics(CdpClient* c) {
         }
         targets.push_back(ctx);
     }
-    if (targets.empty())
+
+    std::vector<LiveMetricsScript> scriptTargets;
+    scriptTargets.reserve(c->liveMetricsScripts.size());
+    for (const auto& script: c->liveMetricsScripts) {
+        if (script.sessionId.empty() && otherRoot) {
+            const bool exists = std::any_of(
+                    otherRoot->liveMetricsScripts.begin(),
+                    otherRoot->liveMetricsScripts.end(),
+                    [&](const LiveMetricsScript& s) {
+                        return s.sessionId == script.sessionId && s.identifier == script.identifier;
+                    });
+            if (!exists)
+                otherRoot->liveMetricsScripts.push_back(script);
+            continue;
+        }
+        scriptTargets.push_back(script);
+    }
+
+    std::vector<std::string> sessionsToUnbind;
+    sessionsToUnbind.reserve(c->liveMetricsSessions.size());
+    for (const auto& sid: c->liveMetricsSessions) {
+        if (sid.empty() && otherRoot)
+            continue;
+        sessionsToUnbind.push_back(sid);
+    }
+
+    if (targets.empty() && scriptTargets.empty())
         return false;
 
-    std::vector<std::string> payloads;
-    payloads.reserve(targets.size());
+    std::vector<std::string>  payloads;
     std::vector<std::int64_t> killIds;
-    killIds.reserve(targets.size());
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        const std::int64_t kid = kKillCmdIdBase + static_cast<std::int64_t>(i);
-        nlohmann::json     cmd = {
-                {"id", kid},
-                {"method", "Runtime.evaluate"},
-                {"params",
-                 {
-                         {"expression", kKillLiveMetricsExpr},
-                         {"contextId", targets[i].contextId},
-                         {"silent", true},
-                         {"returnByValue", true},
-                 }},
-        };
-        if (!targets[i].sessionId.empty())
-            cmd["sessionId"] = targets[i].sessionId;
+    payloads.reserve(scriptTargets.size() + targets.size() + sessionsToUnbind.size());
+    killIds.reserve(scriptTargets.size() + targets.size() + sessionsToUnbind.size());
+
+    std::int64_t nextCmdId = kKillCmdIdBase;
+    auto         pushCmd   = [&](nlohmann::json cmd, const std::string& sessionId) {
+        const std::int64_t kid = nextCmdId++;
+        cmd["id"]              = kid;
+        if (!sessionId.empty())
+            cmd["sessionId"] = sessionId;
         payloads.push_back(cmd.dump());
         killIds.push_back(kid);
+    };
+
+    for (const auto& script: scriptTargets) {
+        pushCmd({{"method", "Page.removeScriptToEvaluateOnNewDocument"},
+                 {"params", {{"identifier", script.identifier}}}},
+                script.sessionId);
+    }
+    for (const auto& target: targets) {
+        pushCmd({{"method", "Runtime.evaluate"},
+                 {"params",
+                  {
+                          {"expression", kKillLiveMetricsExpr},
+                          {"contextId", target.contextId},
+                          {"silent", true},
+                          {"returnByValue", true},
+                  }}},
+                target.sessionId);
+    }
+    for (const auto& sid: sessionsToUnbind) {
+        pushCmd({{"method", "Runtime.removeBinding"}, {"params", {{"name", kLiveMetricsBinding}}}}, sid);
     }
 
     auto hostGuard = AgentHostRef::retain(this, c->agentHost.get());
@@ -609,7 +698,10 @@ bool NativeDevTools::beginDrainLiveMetrics(CdpClient* c) {
     c->onClosed       = nullptr;
     c->pendingKillIds = std::move(killIds);
 
-    logInfo("[cdp] killing {} LiveMetrics context(s) before detach (host={})", payloads.size(), hostGuard.get());
+    logInfo("[cdp] draining LiveMetrics ({} context(s), {} script(s)) before detach (host={})",
+            targets.size(),
+            scriptTargets.size(),
+            hostGuard.get());
     for (const auto& payload: payloads) {
         if (!isCdpClientAlive(c))
             break;

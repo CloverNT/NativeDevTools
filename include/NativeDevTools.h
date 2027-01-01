@@ -76,6 +76,16 @@ private:
         std::int64_t contextId{};
     };
 
+    struct PendingLiveMetricsReq {
+        std::string  sessionId;
+        std::int64_t id{};
+    };
+
+    struct LiveMetricsScript {
+        std::string sessionId;
+        std::string identifier;
+    };
+
     struct HostChannel {
         const void*        implVtable{}; // MUST stay at offset 0: impl vtable = gHostImplVtable; stub.sink_ target
         NativeDevTools*    self{};
@@ -105,6 +115,8 @@ private:
         void*                             user{};
         std::vector<std::string>          liveMetricsSessions;
         std::vector<LiveMetricsCtx>       liveMetricsContexts;
+        std::vector<PendingLiveMetricsReq> pendingLiveMetricsAddReqs;
+        std::vector<LiveMetricsScript>    liveMetricsScripts;
         std::vector<std::int64_t>         pendingKillIds;
         UvTimer                           drainTimer;
         bool                              draining{};

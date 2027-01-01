@@ -379,13 +379,23 @@ void NativeDevTools::detachClientCleanup(void* agentHost, void* client) {
 void NativeDevTools::forceDetachAllSessions(void* agentHost) {
     if (!agentHost)
         return;
-    char* ah = static_cast<char*>(agentHost);
+    char*       ah          = static_cast<char*>(agentHost);
+    void*       prevSession = nullptr;
+    std::size_t prevLen     = 0;
     while (true) {
         char* sb = *reinterpret_cast<char**>(ah + kSessionsVecOff);
         char* se = *reinterpret_cast<char**>(ah + kSessionsVecOff + sizeof(void*));
         if (!sb || !se || sb + sizeof(void*) > se || (se - sb) >= 0x4000)
             break;
-        void* session = *reinterpret_cast<void**>(sb);
+        const std::size_t curLen  = static_cast<std::size_t>(se - sb);
+        void*             session = *reinterpret_cast<void**>(sb);
+        if (session == prevSession && curLen == prevLen) {
+            // Safety valve: force-pop head element so we can never spin forever.
+            eraseVec8(ah + kSessionsVecOff, session);
+            break;
+        }
+        prevSession = session;
+        prevLen     = curLen;
         if (!session) {
             eraseVec8(ah + kSessionsVecOff, nullptr);
             continue;
